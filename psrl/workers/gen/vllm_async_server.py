@@ -1171,6 +1171,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             timeout = aiohttp.ClientTimeout(total=self._timeout)
             self._gateway_client = aiohttp.ClientSession(connector=connector, timeout=timeout)
 
+        manager = self.kv_cache_manager
         payload = build_worker_registration_payload(
             url=f"grpc://{self._server_address}:{self._server_port}",
             model_id=model_id,
@@ -1181,6 +1182,9 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             tp_size=self.config.tensor_model_parallel_size,
             pp_size=self.config.pipeline_model_parallel_size,
             worker_id=str(self.get_replica_idx()),
+            lmcache_instance_id=manager.config.lmcache_instance_id
+            if manager is not None and manager.enabled
+            else None,
         )
 
         try:
@@ -1355,6 +1359,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
         #### Generation ####
 
+        if self.kv_cache_manager is not None:
+            self.kv_cache_manager.tag_request(sampling_params)
         generator = self.engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -1624,6 +1630,19 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             self.kv_cache_manager.set_current_version(version)
 
     ###### Weights Update ######
+
+    async def sync_with_ps(self, ps_version: int, pause_generation: bool = False) -> int:
+        """Synchronize a directly controlled server and return the version it loaded."""
+        if not pause_generation:
+            return await self.pull_model_for_sync(ps_version)
+        try:
+            await self.pause_for_sync()
+            version = await self.pull_model_for_sync(ps_version)
+            await self.resume_after_sync()
+            return version
+        except BaseException:
+            await self.fail_sync()
+            raise
 
     async def pull_model_for_sync(self, ps_version: int) -> int:
         async with self._cache_barrier():

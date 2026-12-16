@@ -13,7 +13,21 @@ class CacheRuntimeError(RuntimeError):
     """Raised when a cache service fails to start or become ready."""
 
 
-def spawn_process(argv: list[str], log_path: str, what: str) -> subprocess.Popen:
+def allocate_node_ports(count: int) -> tuple[str, list[int]]:
+    """Allocate distinct ports across rollout actors through the node's serial Ray scanner."""
+    import ray
+
+    from psrl.utils.common.http_utils import get_host_info
+    from psrl.utils.nixl.port_scanner import get_port_scanner
+
+    _, node_ip = get_host_info()
+    scanner = get_port_scanner(node_ip)
+    return node_ip, ray.get([scanner.find_free_port.remote() for _ in range(count)])
+
+
+def spawn_process(
+    argv: list[str], log_path: str, what: str, *, error_type: type[CacheRuntimeError] = CacheRuntimeError
+) -> subprocess.Popen:
     """
     Launch a detached cache process with its output redirected to a file.
 
@@ -21,6 +35,7 @@ def spawn_process(argv: list[str], log_path: str, what: str) -> subprocess.Popen
         argv (list[str]): Full command line.
         log_path (str): File to append stdout/stderr to.
         what (str): Human-readable process name for logging.
+        error_type: Runtime exception reported to the service owner.
 
     Returns:
         subprocess.Popen: The running process handle.
@@ -29,10 +44,10 @@ def spawn_process(argv: list[str], log_path: str, what: str) -> subprocess.Popen
         CacheRuntimeError: If the process could not be spawned.
     """
     log_dir = os.path.dirname(log_path)
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
     psrl_logger.info(f"[KVCache] Starting {what}: {' '.join(argv)} (log: {log_path})")
     try:
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         with open(log_path, "ab") as log_file:
             return subprocess.Popen(
                 argv,
@@ -41,7 +56,7 @@ def spawn_process(argv: list[str], log_path: str, what: str) -> subprocess.Popen
                 start_new_session=True,
             )
     except OSError as e:
-        raise CacheRuntimeError(f"Failed to start {what}: {e}") from e
+        raise error_type(f"Failed to start {what}: {e}") from e
 
 
 def stop_process(process: subprocess.Popen, what: str) -> None:

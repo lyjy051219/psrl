@@ -19,11 +19,13 @@ psrl_logger = logging.getLogger(__file__)
 
 
 def _lmcache_config(
-    psrl_config: DictConfig, rollout_config, replica: int, node_rank: int, nnodes: int
+    psrl_config: DictConfig, rollout_config, replica: int, node_rank: int, nnodes: int, *, enabled: bool
 ) -> LMCacheConfig:
-    raw = OmegaConf.to_container(psrl_config.lmcache, resolve=True)
+    raw = OmegaConf.to_container(psrl_config.lmcache, resolve=True) if psrl_config.get("lmcache") else {}
+    raw["enable"] = enabled
     replica_id = f"psrl_instance_{replica}"
     raw["replica_id"] = replica_id
+    raw["replica_nnodes"] = nnodes
     raw["lmcache_instance_id"] = f"{replica_id}_n{node_rank}" if nnodes > 1 else replica_id
     flags = resolve_lmcache_event_flags(psrl_config)
     raw["enable_kv_events"] = flags.kv_events
@@ -32,7 +34,7 @@ def _lmcache_config(
         raw["coordinator_host"] = raw.get("coordinator_host") or str(psrl_config.get("ps_manager_ip", "127.0.0.1"))
 
     config = LMCacheConfig(**raw)
-    if config.n_servers > 1:
+    if enabled and config.n_servers > 1:
         if rollout_config.data_parallel_size != 1:
             raise ValueError("LMCacheMPConnector requires data_parallel_size=1 when using multiple MP servers.")
         if config.n_servers != nnodes:
@@ -56,8 +58,12 @@ async def build_kv_cache_manager(
     selected = resolve_backend(psrl_config, rollout_config, tag, is_reward_model=is_reward_model)
     psrl_logger.info(f"[KVCache] Resolved backend={selected!r} for pool={tag!r}, replica={replica}.")
     backend: KVCacheBackend | None = None
-    if selected == "lmcache":
-        config = _lmcache_config(psrl_config, rollout_config, replica, node_rank, nnodes)
+    if selected in ("lmcache", "none"):
+        config = _lmcache_config(
+            psrl_config, rollout_config, replica, node_rank, nnodes, enabled=selected == "lmcache"
+        )
+        if not config.enable:
+            return KVCacheManager(config)
         backend = LMCacheBackend(
             config, log_dir=str(psrl_config.logging_path), model=model, replica=replica, node_rank=node_rank
         )
@@ -65,37 +71,16 @@ async def build_kv_cache_manager(
         if nnodes != 1 or gpus_per_node != 1 or node_rank != 0:
             raise ValueError("Mooncake requires one actor on one GPU.")
         backend = MooncakeBackend(
-            MooncakeConfig(**psrl_config.mooncake), log_dir=str(psrl_config.logging_path), model=model, replica=replica
+            MooncakeConfig(**psrl_config.mooncake),
+            log_dir=str(psrl_config.logging_path),
+            model=model,
+            replica=replica,
+            replicas=(psrl_config.get("deployment") or {}).get("n_rollout_instances", 1),
         )
-    elif selected != "none":
+    else:
         raise ValueError(f"Unknown CPU KV cache backend {selected!r}.")
 
     budget = (psrl_config.get("lmcache") or {}).get("gpu_pin_block_budget", 0)
-    manager = KVCacheManager(backend, gpu_pin_block_budget=budget)
+    manager = KVCacheManager(backend=backend, gpu_pin_block_budget=budget)
     await manager.start()
     return manager
-
-
-class SMGKVCacheAdapter:
-    """Expose GPU pins to every pool and the LMCache transfer API only to LMCache pools."""
-
-    def __init__(self, manager: KVCacheManager) -> None:
-        self._manager = manager
-        self.pin = manager.pin
-        self.unpin = manager.unpin
-        self.config = None
-        self._lmcache = None
-        if isinstance(manager.backend, LMCacheBackend):
-            self._lmcache = manager.backend
-            self.config = self._lmcache.config
-            self.peer_registry = self._lmcache.peer_registry
-            self.set_peer_registry = self._lmcache.set_peer_registry
-            self.transfer_direct = self._lmcache.transfer_direct
-
-    @property
-    def current_version(self) -> int:
-        return self._manager.current_version
-
-    @property
-    def _last_transfer_error(self) -> str:
-        return self._lmcache.last_transfer_error if self._lmcache is not None else "LMCache transfer is disabled."

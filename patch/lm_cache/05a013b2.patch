@@ -3001,3 +3001,28 @@ index 1355823..1b66cba 100644
              )
          )
          request_id = uuid.uuid4().hex
+diff --git a/requirements/common.txt b/requirements/common.txt
+--- a/requirements/common.txt
++++ b/requirements/common.txt
+@@ -13,10 +13,10 @@
+ numpy<=2.2.6
+ numba
+ nvtx
+-opentelemetry-api >= 1.20.0, <= 1.40.0
++opentelemetry-api >= 1.20.0, < 2
+ opentelemetry-sdk >= 1.20.0
+ opentelemetry-exporter-otlp >= 1.20.0
+-opentelemetry-exporter-prometheus >= 0.50b0, <= 0.61b0
++opentelemetry-exporter-prometheus >= 0.50b0, < 1
+ prometheus_client >= 0.18.0, <= 0.24.1
+ psutil
+ py-cpuinfo
+@@ -26,7 +26,7 @@
+ pyyaml
+ pyzmq >= 25.0.0
+ grpcio>=1.78.0
+-protobuf>=6.31.1,<7
++protobuf>=7.35.1,<8
+ redis
+ safetensors
+ setuptools>=77.0.3,<81.0.0

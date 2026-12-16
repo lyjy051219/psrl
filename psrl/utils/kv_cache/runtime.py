@@ -24,6 +24,10 @@ _POLL_INTERVAL_S = 0.5
 _PROBE_TIMEOUT_S = 2.0
 
 
+class LMCacheMPRuntimeError(CacheRuntimeError):
+    """Raised when an LMCache MP server or coordinator fails to start."""
+
+
 async def _probe(url: str) -> bool:
     """
     Return whether an HTTP GET to `url` succeeds.
@@ -53,7 +57,7 @@ async def _await_ready(url: str, timeout_s: float, what: str) -> None:
         what (str): Human-readable process name for error messages.
 
     Raises:
-        CacheRuntimeError: If the endpoint never became ready.
+        LMCacheMPRuntimeError: If the endpoint never became ready.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
@@ -61,7 +65,7 @@ async def _await_ready(url: str, timeout_s: float, what: str) -> None:
         if await _probe(url):
             return
         await asyncio.sleep(_POLL_INTERVAL_S)
-    raise CacheRuntimeError(
+    raise LMCacheMPRuntimeError(
         f"{what} did not become ready at {url} within {timeout_s:.0f}s. Check the process log for startup errors."
     )
 
@@ -114,13 +118,13 @@ class LMCacheMPRuntime:
             log_path (str): File to receive the server's output.
 
         Raises:
-            CacheRuntimeError: If the server fails to start or report
+            LMCacheMPRuntimeError: If the server fails to start or report
                 healthy within `coordinator_health_timeout_s`.
         """
         if self._process is not None:
             return
         argv = _server_cli("server", *self.config.to_server_argv())
-        self._process = spawn_process(argv, log_path, "LMCache MP server")
+        self._process = spawn_process(argv, log_path, "LMCache MP server", error_type=LMCacheMPRuntimeError)
         atexit.register(self.stop)
         try:
             await _await_ready(
@@ -158,12 +162,12 @@ async def start_coordinator(config: LMCacheConfig, log_path: str) -> subprocess.
         subprocess.Popen: The running coordinator process handle.
 
     Raises:
-        CacheRuntimeError: If the coordinator fails to start or report
+        LMCacheMPRuntimeError: If the coordinator fails to start or report
             ready within `coordinator_health_timeout_s`.
     """
     argv = _server_cli("coordinator", *config.to_coordinator_argv())
-    process = spawn_process(argv, log_path, "LMCache coordinator")
-    readiness_url = f"http://{config.coordinator_host}:{config.coordinator_port}/instances"
+    process = spawn_process(argv, log_path, "LMCache coordinator", error_type=LMCacheMPRuntimeError)
+    readiness_url = f"{config.coordinator_url}/instances"
     try:
         await _await_ready(
             readiness_url,

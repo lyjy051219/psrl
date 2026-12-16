@@ -20,7 +20,7 @@ import psutil
 from psrl.utils.kv_cache.backend import KVCacheBackend
 from psrl.utils.kv_cache.config import MooncakeConfig
 from psrl.utils.kv_cache.mooncake_install import MOONCAKE_VERSION
-from psrl.utils.kv_cache.process import spawn_process, stop_process
+from psrl.utils.kv_cache.process import allocate_node_ports, spawn_process, stop_process
 
 psrl_logger = logging.getLogger(__file__)
 
@@ -106,7 +106,7 @@ class MooncakeRuntime:
                     pass
             await asyncio.sleep(0.1)
 
-    async def start(self, log_dir: str, model: str, replica: int) -> None:
+    async def start(self, log_dir: str, model: str, replica: int, *, replicas: int = 1) -> None:
         """
         Publish the worker config inside the Ray actor before vLLM spawns any children.
         """
@@ -121,7 +121,10 @@ class MooncakeRuntime:
         master = check_mooncake_installation()["master"]
         root = Path(self.config.runtime_dir or log_dir).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
-        rpc, self.admin_port = allocate_ports(self.config.port)
+        if replicas > 1:
+            _, (rpc, self.admin_port) = allocate_node_ports(2)
+        else:
+            rpc, self.admin_port = allocate_ports(self.config.port)
         directory = Path(tempfile.mkdtemp(prefix=f"mooncake-r{replica}-", dir=root))
         model_id = hashlib.sha256(model.encode()).hexdigest()[:12]
         self.config = replace(
@@ -220,7 +223,7 @@ class MooncakeBackend(KVCacheBackend):
     name = "mooncake"
     requires_barrier = True
 
-    def __init__(self, config: MooncakeConfig, *, log_dir: str, model: str, replica: int) -> None:
+    def __init__(self, config: MooncakeConfig, *, log_dir: str, model: str, replica: int, replicas: int = 1) -> None:
         if not config.enable:
             raise ValueError("MooncakeBackend requires an enabled configuration.")
         self.runtime = MooncakeRuntime(config)
@@ -228,13 +231,14 @@ class MooncakeBackend(KVCacheBackend):
         self._log_dir = log_dir
         self._model = model
         self._replica = replica
+        self._replicas = replicas
 
     @property
     def config(self) -> MooncakeConfig:
         return self.runtime.config
 
     async def start(self) -> None:
-        await self.runtime.start(self._log_dir, self._model, self._replica)
+        await self.runtime.start(self._log_dir, self._model, self._replica, replicas=self._replicas)
 
     def get_engine_kwargs(self) -> dict:
         return self.config.to_engine_kwargs()

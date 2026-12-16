@@ -14,8 +14,8 @@ variables in the shell that launches the experiment.
 | `MODEL` | Local Hugging Face checkpoint and tokenizer directory, with at least 4096 token IDs |
 | `RUN` | The run directory printed by the benchmark, under `results/kv_cache` by default |
 
-Use one Linux GPU host, one rollout replica, the multiprocessing executor and
-TP, PP, EP and DP of one. The benchmark requires a single KV cache group. Use
+Run the standalone benchmark on one Linux GPU host with one rollout replica,
+the multiprocessing executor and TP, PP, EP and DP of one. It requires a single KV cache group. Use
 a dense, full-attention model that fits alongside the requested GPU blocks.
 The training recipe can require other GPUs for training and validation.
 
@@ -80,6 +80,12 @@ command in a working multi-turn recipe. Keep the recipe's agent, environment,
 dataset, model and trainer settings, match the parallel layout above and omit
 `--cfg job`. Check the resolved pool in the server log with `PSRL_LOGGING_LEVEL=INFO`.
 
+For eight independent rollout GPUs, change `psrl.deployment.n_rollout_instances`
+to `8` in the common arguments for all three runs. Keep one GPU and one node
+per replica. Each Mooncake actor owns its own Master, keys and segment.
+Use `psrl.mooncake.master_server_address=127.0.0.1:0` so the node's port
+scanner assigns distinct RPC and admin ports. A reset affects only that replica.
+
 | Resolved backend | Engine connector | CPU services |
 | --- | --- | --- |
 | `none` | None | None |
@@ -126,14 +132,16 @@ flowchart LR
 ```
 
 The [LMCache backend](../../psrl/utils/kv_cache/lmcache.py) owns its MP
-server, HTTP operations and peer registry. The SMG adapter enables LMCache
-version tags, peer transfers and off-GPU events only for that backend.
+server, HTTP operations and peer registry. The [SMG servicer](../../psrl/workers/gen/lmcache_servicer.py)
+uses the same cache manager as direct generation. Only LMCache pools expose
+peer transfers and off-GPU events. With multi-version caching enabled,
+requests receive the loaded model version when they enter the engine.
 
 ## Configure and own the store
 
 | Setting under `psrl.mooncake` | Meaning |
 | --- | --- |
-| `master_server_address` | `127.0.0.1:0` allocates a local RPC port. A fixed port must be free |
+| `master_server_address` | `127.0.0.1:0` allocates a local RPC port. A fixed port is allowed only for one replica |
 | `runtime_dir` | Private subdirectory parent, defaulting to `psrl.logging_path` |
 | `global_segment_size` | Shared KV capacity per contributing rank, default `8GB` |
 | `local_buffer_size` | Additional private buffer per rank, default `1GB` |
@@ -142,10 +150,12 @@ version tags, peer transfers and off-GPU events only for that backend.
 | `load_async`, `lookup_async`, `save_decode_cache` | Required async load, optional async lookup and optional decode saves. The latter two default to false |
 | `startup_timeout_s`, `drain_timeout_s` | Master readiness and individual drain or reset deadlines |
 
-Sizes accept positive bytes or binary B, KB, MB and GB units. Multiply each
-per-rank value by the contributing rank count to budget the host. Leave extra
-space for the model, Ray, metadata and the operating system. PSRL checks host
-and cgroup availability and verifies the mounted segment capacity at startup.
+Sizes accept positive bytes or binary B, KB, MB and GB units. Budget the sum
+of the segment and buffer for every replica on the same host. Eight replicas
+with `50GB` segments and `1GB` buffers need 408 GiB before the model, Ray,
+metadata and the operating system. PSRL checks available host and cgroup
+memory and verifies mounted capacity per actor. Concurrent startup checks
+do not reserve memory for other actors.
 
 The [runtime](../../psrl/utils/kv_cache/mooncake.py) checks both listeners
 against its child PID, the Master version and leader readiness. It writes

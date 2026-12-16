@@ -6,19 +6,28 @@ import asyncio
 import logging
 import os
 import time
+from typing import NamedTuple
 
 import aiohttp
 
 from psrl.utils.kv_cache.backend import KVCacheBackend
 from psrl.utils.kv_cache.config import LMCacheConfig
+from psrl.utils.kv_cache.process import allocate_node_ports
 from psrl.utils.kv_cache.runtime import LMCacheMPRuntime
 
 psrl_logger = logging.getLogger(__file__)
 
 _MANAGEMENT_TIMEOUT_S = 30.0
-_PEER_REGISTRY_TTL_S = 5.0
+PEER_REGISTRY_TTL_S = 5.0
 _PREFETCH_POLL_INTERVAL_S = 0.2
 _PREFETCH_TIMEOUT_S = 60.0
+
+
+class _Peer(NamedTuple):
+    """A restarted MP server can reuse both its instance ID and its port."""
+
+    url: str
+    registration_time: float | None
 
 
 class LMCacheBackend(KVCacheBackend):
@@ -28,7 +37,9 @@ class LMCacheBackend(KVCacheBackend):
 
     name = "lmcache"
 
-    def __init__(self, config: LMCacheConfig, *, log_dir: str, model: str, replica: int, node_rank: int) -> None:
+    def __init__(
+        self, config: LMCacheConfig, *, log_dir: str = "", model: str = "", replica: int = 0, node_rank: int = 0
+    ) -> None:
         if not config.enable:
             raise ValueError("LMCacheBackend requires an enabled LMCache configuration.")
         self.config = config
@@ -40,27 +51,34 @@ class LMCacheBackend(KVCacheBackend):
 
         # SMG can seed endpoints directly. The coordinator also groups nodes into replicas.
         self.peer_registry: dict[str, list[str]] = {}
-        self._replica_nodes: dict[str, list[str]] = {}
+        self._seeds: dict[str, list[str]] = {}
+        self._replica_nodes: dict[str, dict[str, _Peer]] = {}
         self._replica_of_node: dict[str, str] = {}
         self._peer_registry_refreshed_at = 0.0
+        self._prefetches: set[asyncio.Task[int]] = set()
         self.last_transfer_error = ""
 
     async def start(self) -> None:
         """
         Allocate node-local ports and wait for the MP server to accept requests.
         """
-        import ray
-
-        from psrl.utils.common.http_utils import get_host_info
-        from psrl.utils.nixl.port_scanner import get_port_scanner
-
         if self._runtime is not None:
             return
         config = self.config
-        _, node_ip = get_host_info()
-        port_scanner = get_port_scanner(node_ip)
-        num_ports = 3 if config.enable_p2p else 2
-        ports = ray.get([port_scanner.find_free_port.remote() for _ in range(num_ports)])
+        try:
+            import lmcache
+        except ImportError:
+            psrl_logger.error("[LMCache] Cannot import lmcache. Run bash scripts/install_lmcache.sh.")
+        else:
+            psrl_logger.info(
+                f"[LMCache] version={getattr(lmcache, '__version__', 'unknown')}, "
+                f"offload_size_gb={config.offload_size_gb}, chunk_size={config.chunk_size}, "
+                f"hash_algorithm={config.hash_algorithm}, eviction_policy={config.eviction_policy}, "
+                f"clear_on_weight_update={config.clear_on_weight_update}, multi_version_kv={config.multi_version_kv}, "
+                f"gpu_pin_block_budget={config.gpu_pin_block_budget}, l2_adapters={len(config.l2_adapters or [])}, "
+                f"p2p={config.p2p_transfer_engine if config.enable_p2p else 'off'}."
+            )
+        node_ip, ports = allocate_node_ports(3 if config.enable_p2p else 2)
         config.server_host = "127.0.0.1"
         config.server_port, config.http_port = ports[:2]
         if config.enable_p2p or config.coordinator_event_reporting:
@@ -72,6 +90,12 @@ class LMCacheBackend(KVCacheBackend):
 
         runtime = LMCacheMPRuntime(config)
         await runtime.start(self._log_path)
+        self.attach_runtime(runtime)
+
+    def attach_runtime(self, runtime: LMCacheMPRuntime) -> None:
+        """Take ownership of the running MP server for this node."""
+        if self._runtime is not None and self._runtime is not runtime:
+            raise RuntimeError("Close the current LMCache MP server before attaching another one.")
         self._runtime = runtime
 
     def get_engine_kwargs(self) -> dict:
@@ -84,25 +108,33 @@ class LMCacheBackend(KVCacheBackend):
         from lmcache.integration.vllm.lmcache_mp_connector import build_parallel_strategy_from_vllm_config
 
         strategy = build_parallel_strategy_from_vllm_config(vllm_config, self.config.n_servers)
-        if strategy.kv_world_size < 1:
-            raise ValueError(f"Expected a positive LMCache KV world size, got {strategy.kv_world_size!r}.")
-        self.kv_world_size = strategy.kv_world_size
+        self.set_parallel_geometry(self.model_name, strategy.kv_world_size)
 
-    async def invalidate(self, engine, *, reset_connector: bool, weight_update: bool) -> None:
+    def set_parallel_geometry(self, model_name: str, kv_world_size: int) -> None:
+        """Use the same model and per-chunk rank count for lookup and migration."""
+        if kv_world_size < 1:
+            raise ValueError(f"Expected a positive LMCache KV world size, got {kv_world_size!r}.")
+        self.model_name = model_name
+        self.kv_world_size = kv_world_size
+
+    async def after_weight_update(self) -> None:
         """
         Release obsolete pin groups on every weight update, including when version tags isolate cached KV.
         """
-        await engine.reset_prefix_cache(reset_connector=reset_connector)
-        if weight_update:
-            if self.config.clear_on_weight_update:
-                await self.clear()
-            await self.release_pin_groups()
+        if self.config.clear_on_weight_update:
+            await self.clear()
+        await self.release_pin_groups()
 
     async def close(self) -> None:
         """
         Close the management client and stop the owned MP process after engine shutdown.
         """
         try:
+            pending = tuple(self._prefetches)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             if self._http is not None:
                 await self._http.close()
         finally:
@@ -113,21 +145,24 @@ class LMCacheBackend(KVCacheBackend):
 
     @property
     def coordinator_url(self) -> str:
-        return f"http://{self.config.coordinator_host}:{self.config.coordinator_port}"
+        return self.config.coordinator_url
 
-    async def _request_url(self, method: str, url: str, payload: dict | None = None) -> dict:
+    async def _request_url(self, method: str, url: str, payload: dict | None = None) -> dict | list:
         if self._http is None or self._http.closed:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_MANAGEMENT_TIMEOUT_S))
         async with self._http.request(method, url, json=payload) as resp:
             resp.raise_for_status()
-            if resp.content_length == 0:
+            if not (await resp.read()).strip():
                 return {}
             return await resp.json(content_type=None)
 
     async def _request(self, method: str, path: str) -> dict:
         if self._runtime is None:
             raise RuntimeError("Start the LMCache MP server before calling its management API.")
-        return await self._request_url(method, f"{self._runtime.base_url}{path}")
+        result = await self._request_url(method, f"{self._runtime.base_url}{path}")
+        if not isinstance(result, dict):
+            raise ValueError(f"LMCache returned an invalid response for {path!r}.")
+        return result
 
     async def clear(self) -> None:
         await self._request("POST", "/cache/clear")
@@ -145,48 +180,85 @@ class LMCacheBackend(KVCacheBackend):
         """
         Seed peer endpoints discovered by SMG before the next coordinator refresh.
         """
-        self.peer_registry.update(registry)
+        self._seeds.update(registry)
+        self.peer_registry.update({key: urls for key, urls in registry.items() if key not in self._replica_of_node})
 
-    async def refresh_peer_registry(self, max_age_s: float = _PEER_REGISTRY_TTL_S) -> None:
+    @property
+    def replica_nodes(self) -> dict[str, list[str]]:
+        return {name: list(members) for name, members in self._replica_nodes.items()}
+
+    @property
+    def replica_registry(self) -> dict[str, list[str]]:
+        return {name: [p.url for p in members.values()] for name, members in self._replica_nodes.items()}
+
+    def _index_peers(self, instances: list) -> tuple[dict[str, dict[str, _Peer]], dict[str, str]]:
         """
-        Refresh MP endpoints and replica membership from the coordinator.
+        Resolve both replica IDs and node IDs to complete groups of distinct MP servers.
         """
+        groups: dict[str, dict[str, _Peer]] = {}
+        owners: dict[str, str] = {}
+        counts: dict[str, set[str]] = {}
+        for entry in instances:
+            if not isinstance(entry, dict) or not entry.get("instance_id"):
+                continue
+            node = entry["instance_id"]
+            metadata = entry.get("metadata") or {}
+            if not isinstance(node, str) or not isinstance(metadata, dict):
+                raise ValueError("Invalid LMCache node registration.")
+            replica = metadata.get("replica_id") or node
+            ip, port = entry.get("ip"), entry.get("http_port")
+            if not isinstance(replica, str):
+                raise ValueError(f"Invalid LMCache replica for {node!r}.")
+            if not isinstance(ip, str) or not ip or type(port) is not int or not 0 < port <= 65535:
+                continue
+            members = groups.setdefault(replica, {})
+            if node in owners or metadata.get("node_instance_id", node) != node:
+                raise ValueError(f"Invalid LMCache peer registration for {node!r}.")
+            owners[node] = replica
+            members[node] = _Peer(f"http://{ip}:{port}", entry.get("registration_time"))
+            if "replica_nnodes" in metadata:
+                counts.setdefault(replica, set()).add(str(metadata["replica_nnodes"]))
+
+        peers = {}
+        local_nodes = max(self.config.n_servers, self.config.replica_nnodes)
+        for replica, members in groups.items():
+            size = len(members)
+            complete = counts[replica] == {str(size)} if replica in counts else size >= local_nodes
+            complete &= len({peer.url for peer in members.values()}) == size
+            peers[replica] = dict(sorted(members.items())) if complete else {}
+        return peers, owners
+
+    async def refresh_peer_registry(self, max_age_s: float = PEER_REGISTRY_TTL_S) -> bool:
+        """Return whether the coordinator confirmed this snapshot within the requested age."""
         if not self.config.coordinator_host:
-            return
+            return False
         now = time.monotonic()
-        if self.peer_registry and now - self._peer_registry_refreshed_at < max_age_s:
-            return
+        if self._replica_nodes and now - self._peer_registry_refreshed_at < max_age_s:
+            return True
         try:
             resp = await self._request_url("GET", f"{self.coordinator_url}/instances")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            instances = resp.get("instances") if isinstance(resp, dict) else resp
+            if not isinstance(instances, list):
+                raise ValueError("Invalid LMCache instance list.")
+            peers, owners = self._index_peers(instances)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             psrl_logger.warning(f"[LMCache] Failed to refresh the peer registry with error {e!r}.")
-            return
+            # The last good snapshot can still serve prefetches, but cannot authorize source deletion.
+            return False
 
-        instances = resp.get("instances", []) if isinstance(resp, dict) else resp
-        replica_nodes: dict[str, list[str]] = {}
-        replica_of_node: dict[str, str] = {}
-        for instance in sorted(instances or [], key=lambda item: str(item.get("instance_id", ""))):
-            instance_id = instance.get("instance_id")
-            ip = instance.get("ip")
-            http_port = instance.get("http_port")
-            if not (instance_id and ip and http_port):
-                continue
-            self.peer_registry[instance_id] = [f"http://{ip}:{http_port}"]
-            replica_id = (instance.get("metadata") or {}).get("replica_id")
-            if replica_id:
-                replica_nodes.setdefault(replica_id, []).append(instance_id)
-                replica_of_node[instance_id] = replica_id
-
-        self._replica_nodes = replica_nodes
-        self._replica_of_node = replica_of_node
+        self.peer_registry.clear()
+        self.peer_registry.update(self._seeds)
+        for node, replica in owners.items():
+            members = peers[replica]
+            self.peer_registry[node] = [members[node].url] if members else []
+        self._replica_nodes = peers
+        self._replica_of_node = owners
         self._peer_registry_refreshed_at = now
+        return True
 
-    def _node_ids(self, instance_id: str) -> list[str]:
-        """
-        Resolve a node or replica name to every node holding a shard of the replica's KV.
-        """
-        replica_id = self._replica_of_node.get(instance_id, instance_id)
-        return self._replica_nodes.get(replica_id, [instance_id])
+    def _replica_members(self, instance_id: str) -> dict[str, _Peer]:
+        """Resolve a node or replica name to all nodes holding its KV shards."""
+        return self._replica_nodes.get(self._replica_of_node.get(instance_id, instance_id), {})
 
     async def transfer_direct(
         self,
@@ -218,12 +290,21 @@ class LMCacheBackend(KVCacheBackend):
         if not self.model_name or self.kv_world_size is None:
             raise RuntimeError("Configure the LMCache parallel geometry before transfers.")
 
-        await self.refresh_peer_registry()
-        dst_urls = [url for node in self._node_ids(dst[0]) for url in self.peer_registry.get(node, [])]
-        if not dst_urls:
-            self.last_transfer_error = f"No MP endpoint known for destination {dst[0]!r}."
+        confirmed = await self.refresh_peer_registry(max_age_s=PEER_REGISTRY_TTL_S if copy else 0)
+        source = self._replica_members(src[0])
+        target = self._replica_members(dst[0])
+        if dst[0] in self._replica_nodes or dst[0] in self._replica_of_node:
+            dst_urls = [peer.url for peer in target.values()]
+        else:
+            dst_urls = self.peer_registry.get(dst[0], [])
+        if not isinstance(dst_urls, list) or not dst_urls or not all(isinstance(url, str) and url for url in dst_urls):
+            self.last_transfer_error = f"Missing or incomplete MP endpoints for destination {dst[0]!r}."
             psrl_logger.warning(f"[LMCache] {self.last_transfer_error} The destination will re-prefill.")
             return False
+
+        for label, tier in (("src", src[1]), ("dst", dst[1])):
+            if tier and tier != "LocalCPUBackend":
+                psrl_logger.warning(f"[LMCache] MP transfer ignores {label} tier {tier!r}.")
 
         body = {
             "model_name": self.model_name,
@@ -237,44 +318,73 @@ class LMCacheBackend(KVCacheBackend):
             ),
         }
 
-        results = await asyncio.gather(*(self._prefetch(url, body) for url in dst_urls))
-        failures = [error for error in results if error]
-        if failures:
-            self.last_transfer_error = (
-                f"Destination prefetch failed on {len(failures)}/{len(dst_urls)} nodes ({failures[0]})."
-            )
+        # LMCache frees a warm job on its terminal poll. Keep polling accepted jobs after a sibling fails or SMG exits.
+        tasks = [asyncio.create_task(self._submit_prefetch(url, body)) for url in dst_urls]
+        for task in tasks:
+            self._prefetches.add(task)
+            task.add_done_callback(self._prefetch_done)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            chunks = {task.result() for task in done}
+            if len(chunks) != 1:
+                raise ValueError("Destination MP servers accepted different prefix lengths.")
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            self.last_transfer_error = f"Destination prefetch failed with error {e!r}."
             psrl_logger.warning(f"[LMCache] {self.last_transfer_error} The destination will re-prefill.")
             return False
-        if not copy:
-            await self._delete_at_source(src[0], body)
+        # Seeds can warm a cache but only the coordinator can confirm ownership before a move.
+        if not copy and confirmed and source and target and await self.refresh_peer_registry(max_age_s=0):
+            if target != self._replica_members(dst[0]):
+                self.last_transfer_error = f"Destination {dst[0]!r} changed during prefetch."
+                return False
+            if (
+                source == self._replica_members(src[0])
+                and all(peer.url not in dst_urls for peer in source.values())
+                and len(tokens) // self.config.chunk_size in chunks
+            ):
+                await self._delete_at_source(src[0], body)
         return True
 
-    async def _prefetch(self, base_url: str, body: dict) -> str:
-        """
-        Return the failure reason for one destination node, or an empty string on success.
-        """
-        url = f"{base_url}/cache/prefetches"
-        try:
-            submitted = await self._request_url("POST", url, body)
-            request_id = submitted.get("request_id")
-            chunks = int(submitted.get("chunks", 0))
-            if not request_id or chunks <= 0:
-                return f"{base_url} accepted no chunks"
+    def _prefetch_done(self, task: asyncio.Task[int]) -> None:
+        """Collect late exceptions even when the transfer caller has already returned."""
+        self._prefetches.discard(task)
+        if not task.cancelled():
+            task.exception()
 
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + _PREFETCH_TIMEOUT_S
-            while loop.time() < deadline:
-                status = await self._request_url("GET", f"{url}/{request_id}")
-                state = status.get("status")
-                if state == "completed":
-                    found = int(status.get("found_keys", 0))
-                    return "" if found >= chunks else f"{base_url} acquired {found}/{chunks} chunks"
-                if state not in ("pending", "submitted"):
-                    return f"{base_url} returned status {state!r}"
-                await asyncio.sleep(_PREFETCH_POLL_INTERVAL_S)
-            return f"{base_url} timed out after {_PREFETCH_TIMEOUT_S:.0f}s"
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            return f"{base_url} failed with error {e!r}"
+    async def _submit_prefetch(self, base_url: str, body: dict) -> int:
+        """Consume one warm prefetch's terminal status and return its completed chunk count."""
+        url = f"{base_url}/cache/prefetches"
+        submitted = await self._request_url("POST", url, body)
+        request_id = submitted.get("request_id") if isinstance(submitted, dict) else None
+        if not isinstance(request_id, str) or not request_id or submitted.get("status", "submitted") != "submitted":
+            raise ValueError(f"MP server {base_url!r} accepted no work.")
+        chunks = submitted.get("chunks")
+        if type(chunks) is not int or chunks <= 0:
+            raise ValueError(f"MP server {base_url!r} returned an invalid chunk count {chunks!r}.")
+        await self._await_prefetch(f"{url}/{request_id}", chunks * body["world_size"])
+        return chunks
+
+    async def _await_prefetch(self, url: str, expected_keys: int) -> None:
+        """Require all rank keys for each submitted chunk before allowing source deletion."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PREFETCH_TIMEOUT_S
+        while loop.time() < deadline:
+            status = await self._request_url("GET", url)
+            if not isinstance(status, dict):
+                raise ValueError(f"Invalid prefetch response at {url!r}.")
+            if "request_id" in status and status["request_id"] != url.rsplit("/", 1)[-1]:
+                raise ValueError(f"Mismatched prefetch response at {url!r}.")
+            state = status.get("status")
+            if state == "completed":
+                found = status.get("found_keys")
+                total = status.get("total_keys")
+                if type(found) is int and type(total) is int and found == expected_keys == total:
+                    return
+                raise ValueError(f"Acquired {found!r}/{total!r} keys at {url!r}, expected {expected_keys}.")
+            if state not in ("pending", "submitted"):
+                raise ValueError(f"Unexpected prefetch status {state!r} at {url!r}.")
+            await asyncio.sleep(_PREFETCH_POLL_INTERVAL_S)
+        raise asyncio.TimeoutError(f"Prefetch timed out after {_PREFETCH_TIMEOUT_S:.0f}s at {url!r}.")
 
     async def _delete_at_source(self, src_instance_id: str, body: dict) -> None:
         """
@@ -282,7 +392,7 @@ class LMCacheBackend(KVCacheBackend):
         """
         if not src_instance_id or not self.config.coordinator_host:
             return
-        for node_id in self._node_ids(src_instance_id):
+        for node_id in self._replica_members(src_instance_id):
             request = {
                 "instance_id": node_id,
                 "model_name": body["model_name"],
@@ -295,9 +405,11 @@ class LMCacheBackend(KVCacheBackend):
             }
             try:
                 result = await self._request_url("POST", f"{self.coordinator_url}/cache/delete", request)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                skipped = result.get("skipped") if isinstance(result, dict) else None
+                if type(skipped) is not int or skipped < 0:
+                    raise ValueError("Invalid source deletion response.")
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 psrl_logger.warning(f"[LMCache] Source delete on {node_id!r} failed with error {e!r}.")
                 continue
-            skipped = int(result.get("skipped", 0))
             if skipped:
                 psrl_logger.info(f"[LMCache] Source {node_id!r} retained {skipped} locked or pinned keys.")

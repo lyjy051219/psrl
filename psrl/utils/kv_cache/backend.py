@@ -36,9 +36,13 @@ class KVCacheBackend(ABC):
         if self.requires_barrier or require_empty:
             raise NotImplementedError(f"{self.name} requires an explicit connector drain.")
 
-    @abstractmethod
     async def invalidate(self, engine, *, reset_connector: bool, weight_update: bool) -> None:
         """Reset prefix state according to the backend's weight version policy."""
+        await engine.reset_prefix_cache(reset_connector=reset_connector)
+
+    async def after_weight_update(self) -> None:
+        """Release backend state after all local engine caches have been reset."""
+        return None
 
     @abstractmethod
     async def close(self) -> None:

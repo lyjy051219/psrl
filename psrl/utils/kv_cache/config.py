@@ -119,6 +119,9 @@ class LMCacheConfig:
     # caller that names a replica can reach every one of its nodes.
     replica_id: str = ""
 
+    # Runtime node count for coordinator membership checks, independent of the connector's server URLs.
+    replica_nnodes: int = field(default=1, kw_only=True)
+
     # --- P2P transfer ---
 
     # Enable peer-to-peer KV sharing between instances.
@@ -247,6 +250,11 @@ class LMCacheConfig:
         """Endpoint consumers subscribe to for the LMCache-tier event stream."""
         return f"{self.http_base_url}/cache/events/stream"
 
+    @property
+    def coordinator_url(self) -> str:
+        """HTTP endpoint of the shared MP coordinator."""
+        return f"http://{self.coordinator_host}:{self.coordinator_port}"
+
     def coordinator_metadata(self) -> dict[str, str]:
         """
         Build the free-form metadata this server registers with the coordinator.
@@ -261,6 +269,8 @@ class LMCacheConfig:
         metadata: dict[str, str] = {}
         if self.replica_id:
             metadata["replica_id"] = self.replica_id
+            if self.enable_p2p and self.replica_nnodes > 1:
+                metadata["replica_nnodes"] = str(self.replica_nnodes)
         if self.replica_id and self.lmcache_instance_id:
             metadata["node_instance_id"] = self.lmcache_instance_id
         if self.coordinator_event_reporting and self.enable_kv_events:
@@ -445,10 +455,10 @@ class LMCacheConfig:
             ]
 
         if self.coordinator_host:
-            argv += [
-                "--coordinator-url",
-                f"http://{self.coordinator_host}:{self.coordinator_port}",
-            ]
+            argv += ["--coordinator-url", self.coordinator_url]
+            if self.http_advertise_host:
+                # Match the address used by Ray even when the default network route uses another interface.
+                argv += ["--coordinator-advertise-ip", self.http_advertise_host]
 
         if self.coordinator_event_reporting:
             argv += ["--coordinator-event-reporting"]
@@ -659,18 +669,11 @@ def resolve_backend(
         raise ValueError("Use booleans for psrl.lmcache.enable and psrl.mooncake.enable.")
     if lm.get("enable") and mc.get("enable"):
         raise ValueError("Enable only one of psrl.lmcache.enable and psrl.mooncake.enable.")
-    raw = (rollout_config.get("engine_kwargs") or {}).get("vllm") or {}
-    engine = {key.replace("-", "_"): value for key, value in raw.items() if value is not None}
-    if any(
-        key.split(".")[0] in {"config", "kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}
-        for key in engine
-    ):
-        raise ValueError("Remove vLLM config files, kv_transfer_config and KV offloading options. Use PSRL switches.")
     if not lm.get("enable") and not mc.get("enable"):
         return "none"
 
-    if mc.get("enable"):
-        MooncakeConfig(**mc)
+    mooncake = MooncakeConfig(**mc) if mc.get("enable") else None
+    if mooncake is not None:
         routing = (psrl_config.get("rollout_coordination") or {}).get("routing_strategy") or {}
         if (
             any(
@@ -693,6 +696,13 @@ def resolve_backend(
         is_single_turn=agent.get("default_agent_loop") == "generate_only_agent",
     ):
         return "none"
+    raw = (rollout_config.get("engine_kwargs") or {}).get("vllm") or {}
+    engine = {key.replace("-", "_"): value for key, value in raw.items() if value is not None}
+    if any(
+        key.split(".")[0] in {"config", "kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}
+        for key in engine
+    ):
+        raise ValueError("Remove vLLM config files, kv_transfer_config and KV offloading options. Use PSRL switches.")
     if (
         not rollout_config.get("enable_prefix_caching", True)
         or engine.get("enable_prefix_caching", True) is not True
@@ -701,14 +711,18 @@ def resolve_backend(
         raise ValueError("Enable prefix caching for the external KV cache backend.")
     if rollout_config.get("enable_rollout_routing_replay") or engine.get("enable_return_routed_experts"):
         raise ValueError("Disable routed expert replay when using a KV connector in vLLM 0.30.0.")
-    if lm.get("enable"):
+    if mooncake is None:
         return "lmcache"
 
     if engine.get("cpu_offload_gb", 0) or engine.get("offload_group_size", 0):
         raise ValueError("Disable cpu_offload_gb and offload_group_size for the Mooncake KV cache experiment.")
     deployment = psrl_config.get("deployment") or {}
+    replicas = deployment.get("n_rollout_instances", 1)
+    if type(replicas) is not int or replicas < 1:
+        raise ValueError("Mooncake requires a positive integer n_rollout_instances.")
+    if replicas > 1 and mooncake.port:
+        raise ValueError("Set psrl.mooncake.master_server_address=127.0.0.1:0 for independent rollout replicas.")
     dimensions = (
-        deployment.get("n_rollout_instances", 1),
         deployment.get("rollout_nnodes_per_instance", 1),
         deployment.get("rollout_ngpus_per_node_per_instance", 1),
         rollout_config.get("tensor_model_parallel_size", 1),
@@ -732,5 +746,5 @@ def resolve_backend(
         or deployment.get("trainer_pool_idle_rollout_instances", 0)
         or (deployment.get("heterogeneous_rollout") or {}).get("enable")
     ):
-        raise ValueError("Mooncake requires one rollout replica on one GPU with mp and TP=PP=DP=1.")
+        raise ValueError("Mooncake requires one GPU per rollout replica with mp and TP=PP=DP=EP=1.")
     return "mooncake"

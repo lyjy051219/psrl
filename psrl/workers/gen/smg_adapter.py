@@ -271,6 +271,7 @@ def build_worker_registration_payload(
     pp_size: int,
     kv_block_size: int | None = None,
     worker_id: str | None = None,
+    lmcache_instance_id: str | None = None,
 ) -> dict[str, Any]:
     if role in ("rollout", "validate"):
         request_scope = "all" if fuse_rollout_with_validate else ("validate" if role == "validate" else "train")
@@ -289,6 +290,8 @@ def build_worker_registration_payload(
     # before the first KV event arrives (kv_event_monitor falls back to this).
     if kv_block_size:
         labels["kv_block_size"] = str(kv_block_size)
+    if lmcache_instance_id:
+        labels["lmcache_instance_id"] = lmcache_instance_id
     payload = {
         "url": url,
         "worker_type": "regular",

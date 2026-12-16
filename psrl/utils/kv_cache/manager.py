@@ -4,6 +4,9 @@ import logging
 from collections import deque
 
 from psrl.utils.kv_cache.backend import KVCacheBackend
+from psrl.utils.kv_cache.config import LMCacheConfig
+from psrl.utils.kv_cache.lmcache import PEER_REGISTRY_TTL_S, LMCacheBackend
+from psrl.utils.kv_cache.runtime import LMCacheMPRuntime
 
 psrl_logger = logging.getLogger(__file__)
 
@@ -24,8 +27,27 @@ def _check_pin_targets(targets: list[str], action: str) -> None:
 class KVCacheManager:
     """Coordinate GPU prefix caching and one optional CPU cache backend."""
 
-    def __init__(self, backend: KVCacheBackend | None = None, *, gpu_pin_block_budget: int = 0) -> None:
+    def __init__(
+        self,
+        config: LMCacheConfig | KVCacheBackend | None = None,
+        *,
+        backend: KVCacheBackend | None = None,
+        gpu_pin_block_budget: int | None = None,
+    ) -> None:
+        """
+        Bind a configured backend or construct the MP client for a separately launched LMCache server.
+        """
+        if config is not None and backend is not None:
+            raise ValueError("Pass either a cache configuration or a backend.")
+        if isinstance(config, KVCacheBackend):
+            backend, config = config, None
+        if config is not None and config.enable:
+            backend = LMCacheBackend(config)
         self.backend = backend
+        self._lmcache = backend if isinstance(backend, LMCacheBackend) else None
+        self.config = self._lmcache.config if self._lmcache is not None else config
+        if gpu_pin_block_budget is None:
+            gpu_pin_block_budget = self.config.gpu_pin_block_budget if self.config is not None else 0
         self._gpu_pin_budget = gpu_pin_block_budget
         self._pinned_gpu_blocks = 0
         self._gpu_pinned_order: deque[list[int]] = deque()
@@ -36,6 +58,89 @@ class KVCacheManager:
     @property
     def backend_name(self) -> str:
         return self.backend.name if self.backend is not None else "none"
+
+    @property
+    def enabled(self) -> bool:
+        """Whether this pool has an active LMCache MP server backend."""
+        return self._lmcache is not None
+
+    @property
+    def should_clear_on_weight_update(self) -> bool:
+        return self.enabled and self.config.clear_on_weight_update
+
+    @property
+    def l2_adapters_enabled(self) -> bool:
+        return self.config is not None and bool(self.config.l2_adapters)
+
+    def attach_runtime(self, runtime: LMCacheMPRuntime) -> None:
+        if self._lmcache is None:
+            raise RuntimeError("Attaching an MP server requires LMCache.")
+        self._lmcache.attach_runtime(runtime)
+
+    def set_parallel_geometry(self, model_name: str, kv_world_size: int) -> None:
+        if self._lmcache is not None:
+            self._lmcache.set_parallel_geometry(model_name, kv_world_size)
+
+    @property
+    def model_name(self) -> str:
+        return self._lmcache.model_name if self._lmcache is not None else ""
+
+    @property
+    def kv_world_size(self) -> int:
+        return (self._lmcache.kv_world_size or 1) if self._lmcache is not None else 1
+
+    @property
+    def coordinator_url(self) -> str:
+        if self.config is None:
+            return ""
+        return self.config.coordinator_url
+
+    @property
+    def peer_registry(self) -> dict[str, list[str]]:
+        return self._lmcache.peer_registry if self._lmcache is not None else {}
+
+    @property
+    def replica_nodes(self) -> dict[str, list[str]]:
+        return self._lmcache.replica_nodes if self._lmcache is not None else {}
+
+    @property
+    def replica_registry(self) -> dict[str, list[str]]:
+        return self._lmcache.replica_registry if self._lmcache is not None else {}
+
+    def set_peer_registry(self, registry: dict[str, list[str]]) -> None:
+        if self._lmcache is not None:
+            self._lmcache.set_peer_registry(registry)
+
+    async def refresh_peer_registry(self, max_age_s: float = PEER_REGISTRY_TTL_S) -> None:
+        if self._lmcache is not None:
+            await self._lmcache.refresh_peer_registry(max_age_s)
+
+    @property
+    def _last_transfer_error(self) -> str:
+        return self._lmcache.last_transfer_error if self._lmcache is not None else "LMCache transfer is disabled."
+
+    async def transfer_direct(
+        self,
+        tokens: list[int],
+        src: tuple[str, str],
+        dst: tuple[str, str],
+        copy: bool = False,
+        dst_model_version: int = -1,
+    ) -> bool:
+        if self._lmcache is None:
+            return False
+        return await self._lmcache.transfer_direct(tokens, src, dst, copy, dst_model_version)
+
+    async def clear(self) -> None:
+        """Clear the node's MP cache independently of the engine's GPU state."""
+        if self._lmcache is not None:
+            await self._lmcache.clear()
+
+    async def release_pin_groups(self) -> dict:
+        return await self._lmcache.release_pin_groups() if self._lmcache is not None else {}
+
+    async def pin_group_stats(self) -> dict:
+        return await self._lmcache.pin_group_stats() if self._lmcache is not None else {}
 
     @property
     def drain_timeout_s(self) -> float | None:
@@ -66,8 +171,6 @@ class KVCacheManager:
         """
         transfer = vllm_config.kv_transfer_config
         if self.backend is None:
-            if transfer is not None:
-                raise ValueError("The selected pool must run without a KV connector.")
             return
         expected = self.backend.get_engine_kwargs()["kv_transfer_config"]
         if (
@@ -87,6 +190,15 @@ class KVCacheManager:
         """Commit the local version only after this replica has loaded its weights."""
         self.current_version = version
         psrl_logger.info(f"[KVCache] current_version set to {version}.")
+
+    def tag_request(self, params) -> None:
+        """Stamp the loaded version when the request enters the engine, after any sync pause."""
+        if self.enabled and self.config.multi_version_kv:
+            extra = dict(params.extra_args or {})
+            transfer = dict(extra.get("kv_transfer_params") or {})
+            transfer["lmcache.tag.model_version"] = str(self.current_version)
+            extra["kv_transfer_params"] = transfer
+            params.extra_args = extra
 
     def require_healthy(self) -> None:
         if self._blocked:
@@ -117,11 +229,13 @@ class KVCacheManager:
             if self.requires_barrier and (type(freed) is not int or freed < 0):
                 raise RuntimeError(f"Invalid GPU unpin acknowledgement {freed!r}.")
             if self.backend is None:
-                await engine.reset_prefix_cache(reset_connector=False)
+                await engine.reset_prefix_cache(reset_connector=reset_connector)
             else:
                 await self.backend.invalidate(engine, reset_connector=reset_connector, weight_update=weight_update)
             await engine.reset_mm_cache()
             await engine.reset_encoder_cache()
+            if weight_update and self.backend is not None:
+                await self.backend.after_weight_update()
         except BaseException:
             self._blocked = self.requires_barrier
             raise
