@@ -75,7 +75,7 @@ async def _await_ready(url: str, timeout_s: float, what: str) -> None:
 
 def _spawn(argv: list[str], log_path: str, what: str) -> subprocess.Popen:
     """
-    Launch a detached LMCache process with its output redirected to a file.
+    Launch a detached cache process with its output redirected to a file.
 
     Args:
         argv (list[str]): Full command line.
@@ -91,7 +91,7 @@ def _spawn(argv: list[str], log_path: str, what: str) -> subprocess.Popen:
     log_dir = os.path.dirname(log_path)
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
-    psrl_logger.info(f"[LMCache] Starting {what}: {' '.join(argv)} (log: {log_path})")
+    psrl_logger.info(f"[KVCache] Starting {what}: {' '.join(argv)} (log: {log_path})")
     try:
         with open(log_path, "ab") as log_file:
             return subprocess.Popen(
@@ -118,7 +118,7 @@ def _terminate(process: subprocess.Popen, what: str) -> None:
     try:
         process.wait(timeout=_TERMINATE_GRACE_S)
     except subprocess.TimeoutExpired:
-        psrl_logger.warning(f"[LMCache] {what} ignored SIGTERM. Killing it.")
+        psrl_logger.warning(f"[KVCache] {what} ignored SIGTERM. Killing it.")
         process.kill()
 
 

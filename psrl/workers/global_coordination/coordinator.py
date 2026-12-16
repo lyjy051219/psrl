@@ -196,6 +196,14 @@ class GlobalCoordinator:
         results = await asyncio.gather(*tasks, return_exceptions=True)
         pending_syncs = {task for model in self.models.values() for task in model.sync_tasks.values()}
         results.extend(await asyncio.gather(*pending_syncs, return_exceptions=True))
+        if self.config.psrl.get("mooncake", {}).get("enable", False):
+            rollout = self.models[ROLLOUT_SCOPE]
+            results.extend(
+                await asyncio.gather(
+                    *(rollout.replicas[rid].server.shutdown.remote() for rid in rollout.replica_ids("rollout")),
+                    return_exceptions=True,
+                )
+            )
         failures = [result for result in results if isinstance(result, BaseException)]
         for model in self.models.values():
             try:

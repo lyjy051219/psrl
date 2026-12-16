@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pprint import pprint
 from typing import Any
@@ -40,7 +41,6 @@ from verl.workers.rollout.vllm_rollout.vllm_async_server import (
 )
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -53,7 +53,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 import grpc
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.tms_env import prepend_python_library_path
-from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig, enable_for_pool
+from psrl.utils.kv_cache import KVCacheManager, LMCacheConfig, MooncakeConfig, MooncakeRuntime, resolve_backend
 from psrl.utils.logger import (
     DualOutputHandler,
     EventType,
@@ -76,8 +76,6 @@ from psrl.workers.gen.stats_collector import DPLBStatCollector
 from psrl.workers.gen.utils import DEFAULT_MAX_CONNECTIONS, DEFAULT_TIMEOUT, TokenOutput
 from psrl.workers.gen.zmq_queue import ZMQPushQueue
 from psrl.workers.ps.request_status_tracker import PSRL_RequestStatus
-
-get_encoding()
 
 psrl_logger = logging.getLogger(__file__)
 psrl_logger.setLevel(os.getenv("PSRL_LOGGING_LEVEL", "WARN"))
@@ -199,9 +197,12 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         # For async model pulling
         os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
 
-        # Created before vLLM engine init so LMCache env vars and engine args
-        # are visible to vLLM, then attached to the live engine in run_server().
         self.kv_cache_manager: KVCacheManager | None = None
+        self._master_watch: asyncio.Task | None = None
+        self._sync_paused = False
+        self._cache_owner: asyncio.Task | None = None
+        self._sleep_level: int | None = None
+        self._shutdown_lock = asyncio.Lock()
 
         # NOTE(linsh): Detect pooling models before `generate` selects the inference path.
         self.is_pooling_model = config.get("runner", "generate") == "pooling"
@@ -282,30 +283,25 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         return "psrl.workers.gen.vllm_extension.vLLMWorkerExtension"
 
     async def _build_kv_cache_manager(self) -> KVCacheManager:
-        """Build ``KVCacheManager`` and start this node's LMCache MP server."""
-        lmcache_raw = (
-            OmegaConf.to_container(
-                self.psrl_config.get("lmcache", OmegaConf.create()),
-                resolve=True,
-            )
-            or {}
-        )
-        agent_loop = str(getattr(self.config.agent, "default_agent_loop", ""))
+        """
+        Resolve the pool before starting either cache service inside this actor.
+        """
         pool_tag = self.gen_interface.role
-        if not enable_for_pool(
-            lmcache_raw,
-            pool_tag,
-            is_reward_model=self._is_reward_model(),
-            is_teacher_model=pool_tag == "teacher",
-            is_single_turn=agent_loop == "generate_only_agent",
-        ):
-            if lmcache_raw.get("enable", False):
-                psrl_logger.info(
-                    "[LMCache] Disabled for %s server %s: this pool cannot reuse KV.",
-                    pool_tag,
-                    self.get_replica_idx(),
-                )
-            lmcache_raw["enable"] = False
+        backend = resolve_backend(self.psrl_config, self.config, pool_tag, is_reward_model=self._is_reward_model())
+        psrl_logger.info(
+            f"[KVCache] Resolved backend={backend!r} for pool={pool_tag!r}, replica={self.get_replica_idx()}."
+        )
+        lmcache_raw = OmegaConf.to_container(self.psrl_config.get("lmcache", OmegaConf.create()), resolve=True) or {}
+        lmcache_raw["enable"] = backend == "lmcache"
+        if backend == "mooncake":
+            if self.nnodes != 1 or self.gpus_per_node != 1 or self.node_rank != 0:
+                raise ValueError("Mooncake requires one actor on one GPU.")
+            runtime = MooncakeRuntime(MooncakeConfig(**self.psrl_config.mooncake))
+            manager = KVCacheManager(LMCacheConfig(**lmcache_raw), mooncake=runtime)
+            await runtime.start(
+                str(self.psrl_config.logging_path), str(self.model_config.path), self.get_replica_idx()
+            )
+            return manager
 
         replica_id = f"psrl_instance_{self.get_replica_idx()}"
         lmcache_instance_id = f"{replica_id}_n{self.node_rank}" if self.nnodes > 1 else replica_id
@@ -416,6 +412,57 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
     async def launch_server(
         self, master_address: str | None = None, master_port: int | None = None, dp_rpc_port: int | None = None
     ):
+        try:
+            await self._launch_server(master_address, master_port, dp_rpc_port)
+        except BaseException:
+            await self.shutdown()
+            raise
+
+    async def _watch_master(self) -> None:
+        try:
+            await self.kv_cache_manager.mooncake.watch()
+        except RuntimeError:
+            psrl_logger.exception("[Mooncake] Dedicated Master exited. Stopping the rollout server.")
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        """
+        Stop admission and all Store users before releasing the actor-owned Master.
+        """
+        async with self._shutdown_lock:
+            if self._master_watch is not None and self._master_watch is not asyncio.current_task():
+                self._master_watch.cancel()
+                await asyncio.gather(self._master_watch, return_exceptions=True)
+            self._master_watch = None
+            try:
+                if getattr(self, "_grpc_server", None) is not None:
+                    await self._grpc_server.stop(grace=0)
+                    self._grpc_server = None
+                servicer = getattr(self, "grpc_servicer", None)
+                if servicer is not None and getattr(servicer, "_kv_replay_hub", None) is not None:
+                    await servicer._kv_replay_hub.stop()
+                    servicer._kv_replay_hub = None
+                if self._gateway_client is not None:
+                    await self._gateway_client.close()
+                    self._gateway_client = None
+            finally:
+                try:
+                    if getattr(self, "engine", None) is not None:
+                        self.engine.shutdown()
+                        self.engine = None
+                finally:
+                    if self.kv_cache_manager is not None:
+                        await self.kv_cache_manager.close()
+                    if self.status_queue is not None:
+                        self.status_queue.close()
+                    for name in ("_master_sock", "_dp_rpc_sock", "_dp_master_sock"):
+                        sock = getattr(self, name, None)
+                        if sock is not None:
+                            sock.close()
+
+    async def _launch_server(
+        self, master_address: str | None = None, master_port: int | None = None, dp_rpc_port: int | None = None
+    ):
         """Launch the vLLM HTTP server with PSRL-specific setup.
 
         AGENT(verl): This method is adapted from the original vLLMHttpServer.launch_server in verl.
@@ -450,7 +497,13 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
             set_expandable_segments(True)
 
-        quantization, hf_overrides = self._apply_quantization()
+        from verl.utils.vllm.vllm_quant_utils import set_default_vllm_quantization_backends
+
+        hf_overrides = self._apply_quantization()
+        quantization_config = hf_overrides.get("quantization_config") or getattr(
+            self.model_config.hf_config, "quantization_config", None
+        )
+        set_default_vllm_quantization_backends(quantization_config, engine_kwargs)
 
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
@@ -467,7 +520,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             )
             compilation_config["cudagraph_mode"] = "PIECEWISE"
         if self.config.cudagraph_capture_sizes:
-            engine_kwargs["cuda_graph_sizes"] = self.config.cudagraph_capture_sizes
+            compilation_config["cudagraph_capture_sizes"] = list(self.config.cudagraph_capture_sizes)
 
         compilation_config = json.dumps(compilation_config)
         args = {
@@ -492,7 +545,6 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             "tensor_parallel_size": self.config.tensor_model_parallel_size,
             "seed": self.replica_rank + (self.config.get("seed") or 0),
             "override_generation_config": json.dumps(override_generation_config),
-            "quantization": quantization,
             "hf_overrides": hf_overrides,
             "scheduling_policy": self.config.scheduling_policy,
             "compilation_config": compilation_config,
@@ -637,7 +689,9 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        self._set_lmcache_geometry(vllm_config)
+        self.kv_cache_manager.validate_engine(vllm_config)
+        if self.kv_cache_manager.backend == "lmcache":
+            self._set_lmcache_geometry(vllm_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         # AGENT(VERL): wire preemption_notification_threshold into vLLM for the PSRL gateway loopback.
         vllm_config.scheduler_config.preemption_notification_threshold = (
@@ -698,6 +752,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             kwargs["stat_loggers"] = [preemption_logger_factory]
 
         engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        self.engine = engine_client
         self.config.max_model_len = vllm_config.model_config.max_model_len
 
         # Don't keep the dummy data in memory
@@ -711,9 +766,15 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
 
         # AGENT(VERL): use gRPC server instead of HTTP server in PSRL
 
-        self.engine = engine_client
         assert self.kv_cache_manager is not None, "kv_cache_manager must be initialized before engine startup."
         self.kv_cache_manager.attach_engine(engine_client)
+        if self.kv_cache_manager.backend == "mooncake":
+            runtime = self.kv_cache_manager.mooncake
+            await self.pause_generation(clear_cache=False)
+            await self.kv_cache_manager.drain_mooncake()
+            await runtime.verify_store(empty=True)
+            await self.resume_generation()
+            self._master_watch = asyncio.create_task(self._watch_master())
         psrl_logger.info("[KVCacheManager]: Engine attached after vLLM server initialization.")
 
         if self._is_reward_model():
@@ -892,11 +953,27 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         """
         return await self.engine.engine_core.psrl_get_runtime_snapshots_async()
 
+    @property
+    def _uses_mooncake(self) -> bool:
+        manager = getattr(self, "kv_cache_manager", None)
+        return manager is not None and manager.backend == "mooncake"
+
     async def sleep(self, level: int, force: bool = False):
         reward_model = self._is_reward_model()
         if reward_model:
             await self.close_grpc_generate_admission()
-        if force:
+        if self._uses_mooncake:
+            # Native sleep clears the connector without returning its ACK.
+            if level == 1 and self.psrl_config.tms.range == "all" and not self._tms_weights_cpu_backup_enabled():
+                raise ValueError("Use level 2 sleep for Mooncake with TMS and no weight backup.")
+            self.grpc_servicer.pause_generation_admission()
+            await self.close_grpc_generate_admission()
+            await self.pause_generation(clear_cache=False)
+            await self.kv_cache_manager.reset_caches(reset_connector=False)
+            if level > 0:
+                await self.engine.engine_core.call_utility_async("psrl_sleep_memory", level)
+            self._sleep_level = level
+        elif force:
             await self.pause_generation(clear_cache=False)
             await self.engine.engine_core.call_utility_async("psrl_sleep_memory", level)
         else:
@@ -919,17 +996,66 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             await self.open_grpc_generate_admission()
             return
 
+        if self._uses_mooncake:
+            self.kv_cache_manager.require_healthy()
+            level = self._sleep_level
+            if level is None:
+                return
+            if level > 0:
+                await self.engine.engine_core.call_utility_async("psrl_wake_up_memory", ["weights", "kv_cache"])
+            # Level two requires a weight pull before admission can reopen.
+            if level in (0, 1):
+                await self.resume_after_sync()
+            self._sleep_level = None
+            return
+
         # TMSBackend resumes the graph region implicitly, so omit "graph" here.
         await self.engine.wake_up(tags=["weights", "kv_cache"])
 
+    @asynccontextmanager
+    async def _cache_barrier(self):
+        """
+        Cover initial pulls and wakeup as well as coordinator-initiated sync.
+        """
+        if not self._uses_mooncake:
+            yield
+            return
+        self.kv_cache_manager.require_healthy()
+        task = asyncio.current_task()
+        if self._cache_owner is task:
+            yield
+            return
+        if self._cache_owner is not None:
+            raise RuntimeError("Cannot overlap Mooncake invalidation with another weight or cache operation.")
+        self._cache_owner = task
+        owns_pause = not self._sync_paused
+        try:
+            if owns_pause:
+                await self.pause_for_sync()
+            yield
+            if owns_pause:
+                await self.resume_after_sync()
+        except BaseException:
+            if owns_pause:
+                self._sync_paused = False
+                self.grpc_servicer.fail_generation_admission()
+            raise
+        finally:
+            self._cache_owner = None
+
     async def clear_kv_cache(self):
-        if self.kv_cache_manager is not None and self.kv_cache_manager.is_attached:
-            await self.kv_cache_manager.unpin_all_gpu()
-        else:
-            await self.engine.engine_core.call_utility_async("psrl_unpin_all_gpu")
-        await self.engine.reset_prefix_cache(reset_connector=True)
-        await self.engine.reset_mm_cache()
-        await self.engine.reset_encoder_cache()
+        async with self._cache_barrier():
+            await self._assert_kv_cache_manager().reset_caches()
+
+    async def release_kv_cache(self):
+        if self._uses_mooncake:
+            raise RuntimeError("Use PSRL sleep and wake for Mooncake cache memory transitions.")
+        await super().release_kv_cache()
+
+    async def resume_kv_cache(self):
+        if self._uses_mooncake:
+            raise RuntimeError("Use PSRL sleep and wake for Mooncake cache memory transitions.")
+        await super().resume_kv_cache()
 
     async def pause_generation(
         self,
@@ -937,6 +1063,19 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         wait_for_inflight_requests: bool = False,
         clear_cache: bool = True,
     ):
+        if self._uses_mooncake:
+            if mode == "keep":
+                raise ValueError("Mooncake invalidation requires aborting or draining current requests.")
+            timeout = self.kv_cache_manager.mooncake.config.drain_timeout_s
+            await asyncio.wait_for(
+                self.engine.pause_generation(
+                    mode=mode, wait_for_inflight_requests=wait_for_inflight_requests, clear_cache=False
+                ),
+                timeout,
+            )
+            if clear_cache:
+                await self.kv_cache_manager.reset_caches()
+            return
         await self.engine.pause_generation(
             mode=mode,
             wait_for_inflight_requests=wait_for_inflight_requests,
@@ -944,10 +1083,17 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         )
 
     async def resume_generation(self):
+        if self._uses_mooncake:
+            self.kv_cache_manager.require_healthy()
         await self.engine.resume_generation()
 
     async def close_grpc_generate_admission(self):
-        await self.grpc_servicer.close_generate_admission()
+        if self._uses_mooncake:
+            await asyncio.wait_for(
+                self.grpc_servicer.close_generate_admission(), self.kv_cache_manager.mooncake.config.drain_timeout_s
+            )
+        else:
+            await self.grpc_servicer.close_generate_admission()
 
     async def open_grpc_generate_admission(self):
         await self.grpc_servicer.open_generate_admission()
@@ -959,6 +1105,9 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         await self.close_grpc_generate_admission()
         # KV cache clearing is deferred to pull_model() after weights are updated.
         await self.pause_generation(clear_cache=False)
+        if self._uses_mooncake:
+            await self.kv_cache_manager.drain_mooncake()
+            self._sync_paused = True
         psrl_logger.info(f"Generation paused for parameter server sync: replica={self.get_replica_idx()}.")
 
     async def resume_after_sync(self):
@@ -966,13 +1115,16 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         await self.resume_generation()
         await self.open_grpc_generate_admission()
         self.grpc_servicer.resume_generation_admission()
+        self._sync_paused = False
         psrl_logger.info(f"Generation resumed on replica {self.get_replica_idx()}")
 
     async def fail_sync(self):
-        await self.close_grpc_generate_admission()
-        await self.pause_generation(clear_cache=False)
-        # Failed parked requests must wake and reroute away from the quarantined engine.
-        self.grpc_servicer.fail_generation_admission()
+        try:
+            await self.close_grpc_generate_admission()
+            await self.pause_generation(clear_cache=False)
+        finally:
+            self._sync_paused = False
+            self.grpc_servicer.fail_generation_admission()
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
@@ -1255,17 +1407,19 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             priority=priority,
             data_parallel_rank=data_parallel_rank,
         )
-        if data_parallel_rank not in self.active_task_num:
-            self.active_task_num[data_parallel_rank] = 0
-        self.active_task_num[data_parallel_rank] += 1
-        self.log_active_tasks(data_parallel_rank, task_added=True)
-
-        #### Post processing after generation ####
-
-        # Get final response
+        if self._uses_mooncake and not self.grpc_servicer.begin_generate_admission():
+            return None
         final_res: RequestOutput | None = None
-        async for output in generator:
-            final_res = output
+        try:
+            if data_parallel_rank not in self.active_task_num:
+                self.active_task_num[data_parallel_rank] = 0
+            self.active_task_num[data_parallel_rank] += 1
+            self.log_active_tasks(data_parallel_rank, task_added=True)
+            async for output in generator:
+                final_res = output
+        finally:
+            if self._uses_mooncake:
+                self.grpc_servicer.finish_generate_admission()
         assert final_res is not None, "Generation completed without a final response."
 
         token_ids = final_res.outputs[0].token_ids
@@ -1547,6 +1701,10 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
     ###### Weights Update ######
 
     async def pull_model_for_sync(self, ps_version: int) -> int:
+        async with self._cache_barrier():
+            return await self._pull_model_for_sync(ps_version)
+
+    async def _pull_model_for_sync(self, ps_version: int) -> int:
         data_parallel_ranks = range(self.get_instance_num())
         data_parallel_rank = 0  # take dp 0 as representative for the replica
 
@@ -1591,6 +1749,10 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         return version
 
     async def pull_model(self):
+        async with self._cache_barrier():
+            await self._load_and_invalidate()
+
+    async def _load_and_invalidate(self):
         if self.psrl_config.ps_mode == "cpu" or self.psrl_config.ps_mode == "cpu_ref":
             await self.ray_pull_model()
         elif self.psrl_config.ps_mode == "nixl_cpu" or self.psrl_config.ps_mode == "nixl_gpu":
@@ -1607,10 +1769,9 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             await self.gen_interface.ps_manager_handle.pull_model_state_dict_nixl.remote(pulled_instance_ids)
         # Important: the prefix cache needs to be cleared after pulling the model
         await self.clear_kv_cache()
-        if self.kv_cache_manager is not None and self.kv_cache_manager.should_clear_on_weight_update:
-            await self.kv_cache_manager.clear()
-            psrl_logger.debug("Cleared LMCache backend after model weight update.")
-        if self.kv_cache_manager is not None and self.kv_cache_manager.enabled:
+        if self.kv_cache_manager.enabled:
+            if self.kv_cache_manager.should_clear_on_weight_update:
+                await self.kv_cache_manager.clear()
             await self.kv_cache_manager.release_pin_groups()
 
     async def nixl_pull_model(self) -> None:

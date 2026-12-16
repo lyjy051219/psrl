@@ -119,7 +119,11 @@ def build_rollout_router_args(config: Any, host: str, port: int, ps_manager_addr
         disable_retries=True,
         cache_threshold=float(_cache_aware_cfg(config, "cache_threshold", 0.3)),
         gpu_overlap_weight=float(_cache_aware_cfg(config, "gpu_overlap_weight", 1.0)),
-        lmcache_overlap_weight=float(_cache_aware_cfg(config, "lmcache_overlap_weight", 0.5)),
+        lmcache_overlap_weight=(
+            0.0
+            if cfg_get(config, "psrl.mooncake.enable", False)
+            else float(_cache_aware_cfg(config, "lmcache_overlap_weight", 0.5))
+        ),
         balance_abs_threshold=int(_cache_aware_cfg(config, "balance_abs_threshold", 64)),
         balance_rel_threshold=float(_cache_aware_cfg(config, "balance_rel_threshold", 1.5)),
         balance_token_usage_threshold=float(_cache_aware_cfg(config, "balance_token_usage_threshold", 1.0)),

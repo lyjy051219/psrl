@@ -6,6 +6,7 @@ from collections import deque
 import aiohttp
 
 from psrl.utils.kv_cache.config import LMCacheConfig
+from psrl.utils.kv_cache.mooncake import MooncakeRuntime
 from psrl.utils.kv_cache.runtime import LMCacheMPRuntime
 
 psrl_logger = logging.getLogger(__file__)
@@ -57,19 +58,24 @@ _LEGACY_BACKEND = "LocalCPUBackend"
 
 class KVCacheManager:
     """
-    Manage PSRL KV cache operations against the LMCache MP server.
+    Manage GPU prefix caching and one optional CPU backend.
 
-    The MP server owns all cache state. This manager owns the node-local
-    server process, the management HTTP client, and the GPU pin budget.
+    SMG reads the LMCache config to decide whether to tag requests. It
+    stays disabled when a dedicated Mooncake runtime owns the CPU cache.
     """
 
-    def __init__(self, config: LMCacheConfig) -> None:
+    def __init__(self, config: LMCacheConfig, mooncake: MooncakeRuntime | None = None) -> None:
         """
         Initialize the KV cache manager.
 
         Args:
             config (LMCacheConfig): The resolved LMCache configuration.
+            mooncake: Dedicated Master owned by this actor.
         """
+        if mooncake is not None and (config.enable or not mooncake.config.enable):
+            raise ValueError("Expected exactly one enabled CPU cache backend.")
+        self.mooncake = mooncake
+        self._blocked = False
         self.config = config
         self._gpu_pin_budget: int = config.gpu_pin_block_budget
         self._pinned_gpu_blocks: int = 0
@@ -176,7 +182,7 @@ class KVCacheManager:
                 `engine_core.call_utility_async` dispatches to the scheduler.
         """
         self._inference_engine = inference_engine
-        psrl_logger.info("[LMCache] KVCacheManager: Engine attached.")
+        psrl_logger.info(f"[KVCache] Engine attached with backend={self.backend!r}.")
 
     def set_current_version(self, version: int) -> None:
         """
@@ -223,23 +229,109 @@ class KVCacheManager:
         return self.config.enable
 
     @property
+    def backend(self) -> str:
+        if self.mooncake is not None:
+            return "mooncake"
+        return "lmcache" if self.enabled else "none"
+
+    @property
     def should_clear_on_weight_update(self) -> bool:
-        """Whether to clear the LMCache backend on model weight updates from PS."""
-        return self.config.enable and self.config.clear_on_weight_update
+        """Whether the CPU store must be invalidated after loading weights."""
+        return self.mooncake is not None or (self.enabled and self.config.clear_on_weight_update)
 
     def get_engine_kwargs(self) -> dict:
         """
-        Get vLLM engine kwargs for LMCache integration.
+        Get vLLM engine kwargs for the active backend.
 
         Returns:
             dict: Key-value pairs to merge into vLLM engine arguments.
         """
-        kwargs = self.config.to_engine_kwargs()
-        if kwargs:
-            psrl_logger.info("[LMCache] Injecting engine kwargs into vLLM.")
-        else:
-            psrl_logger.info("[LMCache] No engine kwargs to inject (LMCache disabled).")
-        return kwargs
+        if self.mooncake is not None:
+            return self.mooncake.config.to_engine_kwargs()
+        return self.config.to_engine_kwargs()
+
+    def validate_engine(self, vllm_config) -> None:
+        """
+        Reject any connector or parallel layout changed by vLLM argument processing.
+        """
+        transfer = vllm_config.kv_transfer_config
+        expected = self.get_engine_kwargs().get("kv_transfer_config")
+        if expected is None:
+            if transfer is not None:
+                raise ValueError("The selected pool must run without a KV connector.")
+            return
+        if (
+            not vllm_config.cache_config.enable_prefix_caching
+            or transfer is None
+            or transfer.kv_connector_module_path != expected.get("kv_connector_module_path")
+            or any(getattr(transfer, key) != value for key, value in expected.items())
+        ):
+            raise ValueError(f"Expected APC and the configured {expected['kv_connector']} for this pool.")
+        if self.mooncake is not None:
+            parallel = vllm_config.parallel_config
+            offload = vllm_config.offload_config
+            if (
+                parallel.world_size != 1
+                or parallel.data_parallel_size != 1
+                or parallel.distributed_executor_backend != "mp"
+                or offload.uva.cpu_offload_gb
+                or offload.prefetch.offload_group_size
+            ):
+                raise ValueError("Mooncake requires one local vLLM rank without weight offloading.")
+
+    def require_healthy(self) -> None:
+        if self._blocked:
+            raise RuntimeError("Mooncake invalidation failed. Restart the quarantined rollout actor.")
+        if self.mooncake is not None:
+            self.mooncake.require_process()
+
+    async def drain_mooncake(self) -> None:
+        """
+        Fence pending lookups, loads and saves after the engine has paused.
+        """
+        runtime = self.mooncake
+        if runtime is None:
+            return
+        self.require_healthy()
+        timeout = runtime.config.drain_timeout_s
+        try:
+            await runtime.verify_store()
+            ack = await asyncio.wait_for(
+                self._utility("psrl_drain_mooncake", str(runtime.config_path), timeout), timeout
+            )
+            if ack is not True:
+                raise RuntimeError("Mooncake did not acknowledge the lookup and transfer drain.")
+        except BaseException:
+            self._blocked = True
+            raise
+
+    async def reset_caches(self, *, reset_connector: bool = True) -> None:
+        """
+        Drop GPU pins before reset and independently verify a global Store reset.
+        """
+        self._assert_engine()
+        engine = self._inference_engine
+        runtime = self.mooncake
+        try:
+            await self.drain_mooncake()
+            freed = await self.unpin_all_gpu()
+            if runtime is not None and (type(freed) is not int or freed < 0):
+                raise RuntimeError(f"Invalid GPU unpin acknowledgement {freed!r}.")
+            if runtime is not None:
+                await runtime.verify_store()
+                ack = await asyncio.wait_for(
+                    engine.reset_prefix_cache(reset_connector=reset_connector), runtime.config.drain_timeout_s
+                )
+                if ack is not True:
+                    raise RuntimeError("Mooncake or GPU prefix cache reset failed.")
+                await runtime.verify_store(empty=reset_connector)
+            else:
+                await engine.reset_prefix_cache(reset_connector=reset_connector and self.enabled)
+            await engine.reset_mm_cache()
+            await engine.reset_encoder_cache()
+        except BaseException:
+            self._blocked = runtime is not None
+            raise
 
     # --- HTTP plumbing ---
 
@@ -310,7 +402,10 @@ class KVCacheManager:
         return await self._request_url(method, f"{runtime.base_url}{path}", payload)
 
     async def close(self) -> None:
-        """Release the HTTP client and stop the node-local MP server."""
+        """Release the HTTP client and stop the owned cache service after engine shutdown."""
+        self._inference_engine = None
+        if self.mooncake is not None:
+            self.mooncake.stop()
         if self._http is not None and not self._http.closed:
             await self._http.close()
         self._http = None
