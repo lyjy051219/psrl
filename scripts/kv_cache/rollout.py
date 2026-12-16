@@ -107,8 +107,8 @@ def create_server(args, cfg, settings):
 async def check_engine(server, args, backend: str) -> dict:
     manager = server.kv_cache_manager
     expected = {"apc": None, "lmcache": "LMCacheMPConnector", "mooncake": "MooncakeStoreConnector"}[backend]
-    if manager.backend != ("none" if backend == "apc" else backend):
-        raise RuntimeError(f"Resolved rollout backend {manager.backend!r} differs from {backend!r}.")
+    if manager.backend_name != ("none" if backend == "apc" else backend):
+        raise RuntimeError(f"Resolved rollout backend {manager.backend_name!r} differs from {backend!r}.")
     engine = server.engine.vllm_config
     transfer = engine.kv_transfer_config
     if not engine.cache_config.enable_prefix_caching or getattr(transfer, "kv_connector", None) != expected:
@@ -130,7 +130,7 @@ async def check_engine(server, args, backend: str) -> dict:
         capacity = geometry["store_config"]["global_segment_size"]
         private = geometry["store_config"]["local_buffer_size"]
     if backend == "lmcache":
-        capacity = int(manager.config.offload_size_gb * manager.config.n_servers * 2**30)
+        capacity = int(manager.backend.config.offload_size_gb * manager.backend.config.n_servers * 2**30)
     if backend != "apc" and capacity != args.cpu_gib * 2**30:
         raise RuntimeError("Effective CPU KV capacity differs from the requested budget.")
     if transfer:
@@ -158,10 +158,7 @@ async def invalidate(server) -> None:
     Exercise the production synchronization fence while keeping the same checkpoint.
     """
     await server.pause_for_sync()
-    await server.clear_kv_cache()
-    manager = server.kv_cache_manager
-    if manager.backend == "lmcache":
-        await manager.clear()
+    await server.clear_kv_cache(weight_update=True)
     await server.resume_after_sync()
 
 

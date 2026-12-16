@@ -18,6 +18,9 @@ import logging
 
 from smg_grpc_servicer.vllm.servicer import VllmEngineServicer
 
+import grpc
+from psrl.utils.kv_cache import KVCacheManager
+from psrl.workers.gen.kv_cache import SMGKVCacheAdapter
 from psrl.workers.gen.lmcache_kv_events import LMCacheKvEventBridge
 
 psrl_logger = logging.getLogger(__file__)
@@ -50,18 +53,20 @@ class _MetadataGate:
 class PSRLVllmEngineServicer(VllmEngineServicer):
     """`VllmEngineServicer` that also forwards the node's LMCache events."""
 
-    def __init__(self, *args, lmcache_bridge: LMCacheKvEventBridge | None = None, **kwargs) -> None:
-        """
-        Initialize the servicer.
+    def __init__(self, *args, kv_cache_manager: KVCacheManager, cache_aware: bool, **kwargs) -> None:
+        cache = SMGKVCacheAdapter(kv_cache_manager)
+        super().__init__(*args, kv_cache_manager=cache, **kwargs)
+        self._lmcache_bridge = None
+        if cache_aware and cache.config is not None and cache.config.enable_kv_events:
+            self._lmcache_bridge = LMCacheKvEventBridge(
+                f"http://127.0.0.1:{cache.config.http_port}", current_version=lambda: cache.current_version
+            )
 
-        Args:
-            *args: Positional arguments forwarded to `VllmEngineServicer`.
-            lmcache_bridge: Bridge for this node's off-GPU events, or None to
-                serve only the native vLLM stream.
-            **kwargs: Keyword arguments forwarded to `VllmEngineServicer`.
-        """
-        super().__init__(*args, **kwargs)
-        self._lmcache_bridge = lmcache_bridge
+    async def TransferKv(self, request, context):
+        """Reject peer transfers before SMG reads LMCache-specific instance metadata."""
+        if self.kv_cache_manager.config is None:
+            return await context.abort(grpc.StatusCode.UNIMPLEMENTED, "KV transfer requires LMCache.")
+        return await super().TransferKv(request, context)
 
     async def SubscribeKvEvents(self, request, context):
         """Stream GPU and off-GPU cache events as one monotonic sequence."""

@@ -89,6 +89,28 @@ class ReplicaLifecycle:
         awake = {rid for rid, asleep in zip(replica_ids, sleeping, strict=True) if not asleep}
         return [iid for iid in instance_ids if iid[0] in awake]
 
+    async def pull_and_publish(self, model: ModelState, rid: str, required_version: int) -> None:
+        """Publish the version actually loaded by the replica to every data parallel rank."""
+        version = await model.replicas[rid].server.pull_model_for_sync.remote(required_version)
+        instances = [iid for iid in model.versions if iid[0] == rid]
+        await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
+        for iid in instances:
+            model.set_version(iid, version)
+            model.target_versions[iid] = version
+
+    async def quarantine(self, model: ModelState, replica_ids: list[str]) -> None:
+        """
+        Exclude failed replicas from synchronization and routing until recovery.
+        """
+        for rid in replica_ids:
+            model.replicas[rid].status = InstanceStatus.UNKNOWN
+
+        async def fail_sync(rid: str) -> None:
+            await model.replicas[rid].server.fail_sync.remote()
+
+        await asyncio.gather(*(fail_sync(rid) for rid in replica_ids), return_exceptions=True)
+        await self.gateway.eligibility(model, replica_ids, False)
+
     async def sleep(self, model: ModelState, instance_ids: list) -> bool:
         replica_ids = sorted({iid[0] for iid in model.expand_instances(instance_ids)})
         async with await model.reserve(replica_ids):
@@ -139,12 +161,7 @@ class ReplicaLifecycle:
                 if model.dynamic_weights:
                     method = replica.server.nixl_wake_up if self.use_nixl else replica.server.wake_up
                     await method.remote()
-                    version = await replica.server.pull_model_for_sync.remote(model.ps_version)
-                    instances = [iid for iid in model.versions if iid[0] == rid]
-                    await self.gateway.publish_versions(model, build_weight_version_updates(instances, version))
-                    for iid in instances:
-                        model.set_version(iid, version)
-                        model.target_versions[iid] = version
+                    await self.pull_and_publish(model, rid, model.ps_version)
                 else:
                     await replica.server.wake_up.remote()
 

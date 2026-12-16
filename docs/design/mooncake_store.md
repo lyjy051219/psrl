@@ -97,6 +97,38 @@ and routed expert replay when selecting a connector. Keep TransferQueue on
 P2P, pin groups, L2 adapters, KV migration and LMCache overlap scoring.
 The ordinary GPU KV event stream, PSRL scheduler and TITO routing remain available.
 
+## How Mooncake connects to PSRL
+
+The [rollout factory](../../psrl/workers/gen/kv_cache.py) creates a
+[manager](../../psrl/utils/kv_cache/manager.py) with zero or one
+[CPU backend](../../psrl/utils/kv_cache/backend.py). The manager owns GPU
+pins and the local weight version. The backend owns the service, connector
+settings and invalidation policy. vLLM moves KV tensors directly through
+its native connector.
+
+```mermaid
+flowchart LR
+    subgraph PSRL
+        M[KVCacheManager] --> B[MooncakeBackend]
+        B --> R[MooncakeRuntime]
+    end
+    subgraph vLLM
+        C[MooncakeStoreConnector]
+    end
+    subgraph Mooncake
+        S[Store]
+        A[Master]
+    end
+    B -->|configures| C
+    R -->|starts and monitors| A
+    C <-->|KV blocks| S
+    S -->|metadata| A
+```
+
+The [LMCache backend](../../psrl/utils/kv_cache/lmcache.py) owns its MP
+server, HTTP operations and peer registry. The SMG adapter enables LMCache
+version tags, peer transfers and off-GPU events only for that backend.
+
 ## Configure and own the store
 
 | Setting under `psrl.mooncake` | Meaning |
@@ -128,7 +160,10 @@ loads and saves. After loading weights, PSRL releases GPU pins, checks the
 GPU and connector reset acknowledgement, verifies an empty Store and clears
 MM and encoder caches. Changed segments, missing ownership or a failed reset
 block service. Restart the affected actor with a fresh Master. Level 2 sleep
-drops local KV and requires a weight pull before serving again.
+drops local KV and requires a weight pull before serving again. Disable
+`psrl.profile.fix_weight` when using level 2 sleep. Clearing caches after wake
+cannot substitute for reloading the weights. A failed manual sync disables
+routing to the affected replica and releases waiting requests.
 
 ## Verify recovery on the GPU
 

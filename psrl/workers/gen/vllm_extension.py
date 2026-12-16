@@ -109,29 +109,9 @@ class NIXLWorker(Worker):
 
 class vLLMWorkerExtension:
     def psrl_drain_mooncake_worker(self, config_path: str, timeout: float) -> bool:
-        """
-        Wait for both transfer directions before invalidating or releasing GPU blocks.
-        """
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
+        from vllm_patches.mooncake import drain_worker
 
-        connector = get_kv_transfer_group()
-        if not isinstance(connector, MooncakeStoreConnector) or os.environ.get("MOONCAKE_CONFIG_PATH") != config_path:
-            raise RuntimeError("Worker did not initialize the expected Mooncake Store connector.")
-        worker = connector.connector_worker
-        deadline = time.monotonic() + timeout
-        if worker.lookup_server is None or not worker.lookup_server.thread.is_alive():
-            raise RuntimeError("The Mooncake lookup and reset server is unavailable.")
-        if not worker.kv_recv_threads or worker.kv_send_thread is None:
-            raise RuntimeError("Mooncake transfer threads are missing.")
-        for thread in (worker.kv_send_thread, *worker.kv_recv_threads):
-            while thread.request_queue.unfinished_tasks:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Mooncake KV transfers did not drain.")
-                time.sleep(0.01)
-            if not thread.is_alive():
-                raise RuntimeError("A Mooncake transfer thread has exited.")
-        return True
+        return drain_worker(config_path, timeout)
 
     def monkey_patch_model(self, vocab_size: int) -> None:
         """Apply model patches required before serving requests."""

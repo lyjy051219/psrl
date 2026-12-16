@@ -51,22 +51,9 @@ def _patch_engine_core_psrl_methods() -> None:
         return self.scheduler.psrl_unpin_all_gpu()
 
     def psrl_drain_mooncake(self, config_path: str, timeout: float) -> bool:
-        """
-        Fence queued lookup futures after vLLM has drained pending push work.
-        """
-        if not self.is_scheduler_paused() or self.scheduler.has_requests() or self.scheduler.requests:
-            raise RuntimeError("Mooncake requires a paused, idle scheduler.")
-        if os.environ.get("MOONCAKE_CONFIG_PATH") != config_path:
-            raise RuntimeError("EngineCore did not inherit the actor's Mooncake configuration.")
-        client = self.scheduler.connector.connector_scheduler.client
-        # Discarded requests can leave a running lookup in the serial executor.
-        client.executor.submit(lambda: None).result(timeout=timeout)
-        if client.futures:
-            raise RuntimeError("Mooncake still has pending request lookups.")
-        replies = self.model_executor.collective_rpc(
-            "psrl_drain_mooncake_worker", args=(config_path, timeout), timeout=timeout
-        )
-        return len(replies) == 1 and replies[0] is True
+        from vllm_patches.mooncake import drain_engine_core
+
+        return drain_engine_core(self, config_path, timeout)
 
     def psrl_get_runtime_snapshot(
         self,

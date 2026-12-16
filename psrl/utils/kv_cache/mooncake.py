@@ -17,9 +17,10 @@ from pathlib import Path
 import aiohttp
 import psutil
 
+from psrl.utils.kv_cache.backend import KVCacheBackend
 from psrl.utils.kv_cache.config import MooncakeConfig
 from psrl.utils.kv_cache.mooncake_install import MOONCAKE_VERSION
-from psrl.utils.kv_cache.runtime import _spawn, _terminate
+from psrl.utils.kv_cache.process import spawn_process, stop_process
 
 psrl_logger = logging.getLogger(__file__)
 
@@ -144,7 +145,7 @@ class MooncakeRuntime:
             "--enable_offload=false",
         ]
         try:
-            self.process = _spawn(argv, str(log_path), "Mooncake Master")
+            self.process = spawn_process(argv, str(log_path), "Mooncake Master")
             atexit.register(self.stop)
             await asyncio.wait_for(self._await_ready(), self.config.startup_timeout_s)
             temporary = self.config_path.with_suffix(".tmp")
@@ -203,8 +204,7 @@ class MooncakeRuntime:
             return
         atexit.unregister(self.stop)
         if self.process is not None:
-            _terminate(self.process, "Mooncake Master")
-            self.process.wait()
+            stop_process(self.process, "Mooncake Master")
             self.process = None
         if self.config_path is not None:
             if os.environ.get(CONFIG_PATH) == str(self.config_path):
@@ -212,3 +212,72 @@ class MooncakeRuntime:
             self.config_path.unlink(missing_ok=True)
             self.config_path.with_suffix(".tmp").unlink(missing_ok=True)
             self.config_path = None
+
+
+class MooncakeBackend(KVCacheBackend):
+    """Fence vLLM transfers before changing the dedicated Store's shared key space."""
+
+    name = "mooncake"
+    requires_barrier = True
+
+    def __init__(self, config: MooncakeConfig, *, log_dir: str, model: str, replica: int) -> None:
+        if not config.enable:
+            raise ValueError("MooncakeBackend requires an enabled configuration.")
+        self.runtime = MooncakeRuntime(config)
+        self.drain_timeout_s = config.drain_timeout_s
+        self._log_dir = log_dir
+        self._model = model
+        self._replica = replica
+
+    @property
+    def config(self) -> MooncakeConfig:
+        return self.runtime.config
+
+    async def start(self) -> None:
+        await self.runtime.start(self._log_dir, self._model, self._replica)
+
+    def get_engine_kwargs(self) -> dict:
+        return self.config.to_engine_kwargs()
+
+    def configure_engine(self, vllm_config) -> None:
+        parallel = vllm_config.parallel_config
+        offload = vllm_config.offload_config
+        if (
+            parallel.world_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.distributed_executor_backend != "mp"
+            or offload.uva.cpu_offload_gb
+            or offload.prefetch.offload_group_size
+        ):
+            raise ValueError("Mooncake requires one local vLLM rank without weight offloading.")
+
+    def require_healthy(self) -> None:
+        self.runtime.require_process()
+
+    async def watch(self) -> None:
+        await self.runtime.watch()
+
+    async def drain(self, engine, *, require_empty: bool = False) -> None:
+        await self.runtime.verify_store()
+        timeout = self.drain_timeout_s
+        ack = await asyncio.wait_for(
+            engine.engine_core.call_utility_async("psrl_drain_mooncake", str(self.runtime.config_path), timeout),
+            timeout,
+        )
+        if ack is not True:
+            raise RuntimeError("Mooncake did not acknowledge the lookup and transfer drain.")
+        if require_empty:
+            await self.runtime.verify_store(empty=True)
+
+    async def invalidate(self, engine, *, reset_connector: bool, weight_update: bool) -> None:
+        if weight_update and not reset_connector:
+            raise ValueError("Mooncake weight updates require a full connector reset.")
+        # A reset clears every key on this Master, so verify ownership on both sides of the call.
+        await self.runtime.verify_store()
+        ack = await asyncio.wait_for(engine.reset_prefix_cache(reset_connector=reset_connector), self.drain_timeout_s)
+        if ack is not True:
+            raise RuntimeError("Mooncake or GPU prefix cache reset failed.")
+        await self.runtime.verify_store(empty=reset_connector)
+
+    async def close(self) -> None:
+        self.runtime.stop()
