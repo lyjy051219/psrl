@@ -129,3 +129,36 @@ def check_mooncake_installation() -> dict[str, str]:
             f"Mooncake must provide ReplicateConfig and the required Store methods. Missing {missing!r}."
         )
     return {**env, "package": package, "version": dist.version, "master": str(master), "store": _store.__file__}
+
+
+def main() -> None:
+    """
+    Install the wheel for the active CUDA runtime and verify its native Store.
+    """
+    import argparse
+    import json
+    import shlex
+    import subprocess
+
+    parser = argparse.ArgumentParser(prog="scripts/install_mooncake.sh", description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Show the install commands without loading CUDA.")
+    args = parser.parse_args()
+
+    def install_command(package: str) -> list[str]:
+        return [sys.executable, "-m", "pip", "install", "--only-binary=:all:", f"{package}=={MOONCAKE_VERSION}"]
+
+    if args.dry_run:
+        result = {"command": "bash scripts/install_mooncake.sh"}
+        result.update({f"CUDA {major}": shlex.join(install_command(pkg)) for major, pkg in CUDA_WHEELS.items()})
+    else:
+        try:
+            package = mooncake_wheel(cuda_environment()["torch_cuda"])
+            subprocess.run(install_command(package), check=True)
+            result = check_mooncake_installation()
+        except (ImportError, OSError, AttributeError, RuntimeError, subprocess.CalledProcessError) as exc:
+            parser.error(f"Mooncake installation failed. {exc}")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

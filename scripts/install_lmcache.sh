@@ -18,11 +18,17 @@ if [[ ! -e "$LMCACHE_PATH/.git" ]]; then
 fi
 pushd "$LMCACHE_PATH"
 git checkout "$LMCACHE_REF"
-for scope in 'lmcache/*' 'requirements/*'; do
-    if ! git apply --include="$scope" --reverse --check "$LMCACHE_PATCH" 2>/dev/null; then
-        git apply --include="$scope" "$LMCACHE_PATCH"
+apply_lmcache_patch() {
+    if ! git apply --reverse --check "$@" "$LMCACHE_PATCH" 2>/dev/null; then
+        git apply "$@" "$LMCACHE_PATCH"
     fi
-done
+}
+
+# The connector, message queue and dependency changes can already be applied independently.
+mq_path=lmcache/v1/multiprocess/mq.py
+apply_lmcache_patch --exclude="$mq_path" --include='lmcache/*'
+apply_lmcache_patch --include="$mq_path"
+apply_lmcache_patch --include='requirements/*'
 rm -rf ./*.so ./build
 python -m pip uninstall lmcache -y
 python -m uv pip install --no-cache-dir -e . --no-build-isolation -v \
@@ -30,7 +36,7 @@ python -m uv pip install --no-cache-dir -e . --no-build-isolation -v \
 popd
 
 echo "Check if LMCache is installed correctly"
-python -c "import torch; import lmcache.c_ops as lmc_ops; print('OK')"
+python -c "import torch, lmcache.cuda_ops, lmcache.lmcache_native, lmcache.v1.multiprocess.mq"
 
 python -m uv pip install "nvidia-nccl-cu12==2.29.7"
 python "${SCRIPT_DIR}/check_environment.py"

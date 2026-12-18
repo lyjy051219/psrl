@@ -2852,6 +2852,180 @@ index 90688f1..1548524 100644
                  else:
                      total_bytes = 0
                  num_tokens = num_chunks * self._ctx.chunk_size if stored_count else 0
+diff --git a/lmcache/v1/multiprocess/mq.py b/lmcache/v1/multiprocess/mq.py
+index cdee5ab..038aac1 100644
+--- a/lmcache/v1/multiprocess/mq.py
++++ b/lmcache/v1/multiprocess/mq.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
+ from concurrent.futures import Future, ThreadPoolExecutor
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any, Callable, Generic, Optional, TypeVar, get_type_hints
+ import enum
+ import inspect
+@@ -19,6 +19,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
+ from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
+ from lmcache.v1.multiprocess.custom_types import (
+     DeviceIPCWrapper,
++    PrepareRetrieveResponse,
+     get_customized_decoder,
+     get_customized_encoder,
+ )
+@@ -63,6 +64,64 @@ def unwrap_request_payloads(
+     return decoded_payloads
+
+
++# Keep one atomic ZMQ message per RPC. MessagePack binary fields are limited to 4 GiB minus one byte.
++_INLINE_FRAME_BYTES = 128 * 1024 * 1024
++
++
++def _encode_frames(values: list[Any], classes: list[Any]) -> list[bytes | memoryview]:
++    """Move large inline KV bytes out of the last field into ordered ZMQ frames."""
++    if classes == [PrepareRetrieveResponse]:
++        data = values[-1].data
++    elif classes == get_payload_classes(RequestType.COMMIT_STORE):
++        data = values[-1]
++    else:
++        data = b""
++
++    if len(data) <= _INLINE_FRAME_BYTES:
++        return [msgspec_encode(v, cls=c) for v, c in zip(values, classes, strict=True)]
++
++    # The typed header also prevents a non-paging peer from accepting a partial transfer.
++    meta = (
++        replace(values[-1], data=b"")
++        if classes[-1] is PrepareRetrieveResponse
++        else None
++    )
++    frames: list[bytes | memoryview] = [
++        msgspec_encode(v, cls=c) for v, c in zip(values[:-1], classes[:-1], strict=True)
++    ]
++    frames.append(msgspec.msgpack.encode((len(data), meta)))
++    view = memoryview(data)
++    for offset in range(0, len(data), _INLINE_FRAME_BYTES):
++        frames.append(view[offset : offset + _INLINE_FRAME_BYTES])
++    return frames
++
++
++def _decode_frames(frames: list[bytes], classes: list[Any]) -> list[Any]:
++    """Reassemble inline KV before passing it to the original handler or future."""
++    if len(frames) <= len(classes):
++        return unwrap_request_payloads(frames, classes)
++    retrieve = classes == [PrepareRetrieveResponse]
++    if not retrieve and classes != get_payload_classes(RequestType.COMMIT_STORE):
++        raise ValueError("Payload count does not match expected count.")
++
++    size, meta = msgspec.msgpack.decode(
++        frames[len(classes) - 1], type=tuple[int, PrepareRetrieveResponse | None]
++    )
++    pages = frames[len(classes) :]
++    if (
++        retrieve != (meta is not None)
++        or (meta is not None and meta.data)
++        or size <= _INLINE_FRAME_BYTES
++        or len(pages) != (size + _INLINE_FRAME_BYTES - 1) // _INLINE_FRAME_BYTES
++        or any(len(page) != _INLINE_FRAME_BYTES for page in pages[:-1])
++        or sum(map(len, pages)) != size
++    ):
++        raise ValueError("Invalid inline KV frame sequence.")
++    prefix = unwrap_request_payloads(frames[: len(classes) - 1], classes[:-1])
++    data = b"".join(pages)
++    return prefix + [replace(meta, data=data) if meta is not None else data]
++
++
+ _SPECIAL_ENCODER_DECODERS = {
+     DeviceIPCWrapper: (
+         get_customized_encoder(DeviceIPCWrapper),
+@@ -322,17 +381,13 @@ class MessageQueueClient:
+                             f"the lmcache client and lmcache server."
+                         )
+
+-                    b_payloads = [
+-                        msgspec_encode(payload, cls=cls)
+-                        for payload, cls in zip(
+-                            wrapped_request.request_payloads,
+-                            payload_classes,
+-                            strict=False,
+-                        )
+-                    ]
++                    b_payloads = _encode_frames(
++                        wrapped_request.request_payloads, payload_classes
++                    )
+                     self.pending_futures[request_uid] = wrapped_request.future
++                    frames = [b_request_uid, b_request_type] + b_payloads
+                     self.socket.send_multipart(
+-                        [b_request_uid, b_request_type] + b_payloads
++                        frames, copy=not isinstance(frames[-1], memoryview)
+                     )
+                 except Exception as exc:
+                     self.pending_futures.pop(request_uid, None)
+@@ -363,8 +418,12 @@ class MessageQueueClient:
+         if request_uid in self.pending_futures:
+             future = self.pending_futures.pop(request_uid)
+             if b_response:
+-                response = msgspec_decode(b_response[0], cls=response_cls)
+-                future.set_result(response)
++                try:
++                    (response,) = _decode_frames(b_response, [response_cls])
++                except Exception as exc:
++                    future.set_exception(exc)
++                else:
++                    future.set_result(response)
+             else:
+                 future.set_result(None)
+
+@@ -472,7 +531,7 @@ class BlockingRequestHandler(RequestHandlerBase[ResponseType]):
+             "BlockingRequestHandler has no executor assigned. "
+             "Call add_normal_thread_pool or add_affinity_thread_pool first."
+         )
+-        decoded_payloads = unwrap_request_payloads(payloads, self.payload_clss)
++        decoded_payloads = _decode_frames(payloads, self.payload_clss)
+         if isinstance(self.executor, AffinityThreadPool):
+             return self.executor.submit(
+                 self.handler, *decoded_payloads, affinity_key=affinity_key
+@@ -577,12 +636,11 @@ class MessageQueueServer:
+             try:
+                 response = fut.result()
+                 response_cls = handler_entry.get_response_class()
+-                b_response = msgspec_encode(response, cls=response_cls)
+-                frames_to_send = (
+-                    prefix_frames + [b_response]
+-                    if response is not None
+-                    else prefix_frames
+-                )
++                frames_to_send = prefix_frames
++                if response is not None:
++                    frames_to_send = prefix_frames + _encode_frames(
++                        [response], [response_cls]
++                    )
+
+                 self.output_queue.put(frames_to_send)
+                 self._output_efd.notify()
+@@ -643,6 +701,9 @@ class MessageQueueServer:
+                     )
+                     logger.error("Available handlers: %s", list(self.handlers.keys()))
+
++                # Release large store frames before blocking in the next poll.
++                del msg, payloads
++
+             # Send the responses
+             if outbound_state and outbound_state & zmq.POLLIN:
+                 # Consume the notifier counter (resets atomically)
+@@ -651,7 +712,11 @@ class MessageQueueServer:
+                 # Process the output tasks
+                 try:
+                     while frames_to_send := self.output_queue.get_nowait():
+-                        self.socket.send_multipart(frames_to_send)
++                        self.socket.send_multipart(
++                            frames_to_send,
++                            copy=not isinstance(frames_to_send[-1], memoryview),
++                        )
++                        del frames_to_send
+                 except queue.Empty:
+                     pass
+
 diff --git a/lmcache/v1/multiprocess/pin_policy.py b/lmcache/v1/multiprocess/pin_policy.py
 new file mode 100644
 index 0000000..f7b8eb0

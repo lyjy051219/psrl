@@ -4,4 +4,4 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-exec python -m scripts.kv_cache.preflight --install "$@"
+exec python psrl/utils/kv_cache/mooncake_install.py "$@"

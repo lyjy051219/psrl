@@ -1,24 +1,10 @@
 # Mooncake Store for multi-turn rollout
 
 Use vLLM APC for GPU prefixes and select one optional DRAM store per rollout pool.
-Run the smoke check before comparing performance. A successful smoke run requires a
-completed external read after GPU eviction and exact agreement with the APC control.
 
 ## Prepare the environment
 
-Run from the root of this checkout in a PSRL GPU environment. Set the following
-variables in the shell that launches the experiment.
-
-| Variable | Value |
-| --- | --- |
-| `MODEL` | Local Hugging Face checkpoint and tokenizer directory, with at least 4096 token IDs |
-| `RUN` | The run directory printed by the benchmark, under `results/kv_cache` by default |
-
-Run the standalone benchmark on one Linux GPU host with one rollout replica,
-the multiprocessing executor and TP, PP, EP and DP of one. It requires a single KV cache group. Use
-a dense, full-attention model that fits alongside the requested GPU blocks.
-The training recipe can require other GPUs for training and validation.
-
+Run from the root of this checkout in a PSRL GPU environment.
 Use PSRL's patched vLLM 0.30.0, its `custom_patches` plugin, veRL and the
 PSRL build of SMG. For LMCache use the patched 0.5.5 MP package from the
 GPU image or the project's [LMCache installer](../../scripts/install_lmcache.sh)
@@ -31,12 +17,9 @@ the package and its plugin from here before running a local branch.
 python -m pip install --no-deps -e patch/vllm/vllm_plugin -e .
 bash scripts/install_mooncake.sh --dry-run
 bash scripts/install_mooncake.sh
-python -m scripts.kv_cache.preflight --backend apc
-python -m scripts.kv_cache.preflight --backend mooncake
-python -m scripts.kv_cache.preflight --backend lmcache
 ```
 
-Run the installer and Mooncake check only on hosts that need Mooncake.
+Run the installer only on hosts that need Mooncake.
 The installer checks the Python ABI, architecture, PyTorch CUDA version,
 container CUDA version when set, and loaded `libcudart`. CUDA 12 selects
 `mooncake-transfer-engine==0.3.14`. CUDA 13 selects
@@ -175,100 +158,13 @@ drops local KV and requires a weight pull before serving again. Disable
 cannot substitute for reloading the weights. A failed manual sync disables
 routing to the affected replica and releases waiting requests.
 
-## Verify recovery on the GPU
-
-```bash
-python -m scripts.kv_cache.benchmark compare --dry-run
-python -m scripts.kv_cache.benchmark smoke --model "$MODEL" --gpu 0 --backend mooncake
-python -m scripts.kv_cache.benchmark smoke --model "$MODEL" --gpu 0 --backend lmcache
-```
-
-Each smoke includes its own APC control. Use `--backend all` to check both
-stores with one control. The driver starts a local Ray instance. Each arm runs
-a fresh PSRL rollout server with fixed checkpoint weights, the production
-scheduler and the SMG streaming gRPC servicer. The client sends precomputed
-token IDs directly to that worker. This isolates cache behavior from gateway
-selection, prompt rendering and training. Full TITO, distributed synchronization
-and real changes between weight snapshots require separate training validation.
-
-1. An unrelated request warms the engine. The cold request uses a chunk-aligned
-   prefix plus one suffix token. A completed store must be observed.
-2. A repeat must hit GPU APC. Independent prompts then compete for more blocks
-   than the GPU budget. No cache clear occurs during this eviction test.
-3. The same prefix with a different suffix must miss GPU APC. Each store must
-   complete a positive-byte load and restore prompt tokens with zero transfer
-   failures. The APC control computes the whole prompt. Greedy output IDs must
-   match exactly. A missing observation or mismatch invalidates the repeat.
-4. A separate synchronization pause and reset keeps the checkpoint fixed.
-   The next request must be cold, then write and recover its prefix again.
-
-If the CPU budget cannot retain the prefix under pressure, increase `--cpu-gib`
-or reduce `--gpu-blocks` for every arm. Leave space for one full context and
-the GPU null block. Set `--master-port` only when a fixed free port is required.
-
-## Compare and summarize
-
-```bash
-python -m scripts.kv_cache.benchmark compare --model "$MODEL" --gpu 0 --tp 1 \
-    --cpu-gib 8 --buffer-gib 1 --gpu-blocks 512 --block-size 16 --chunk-size 256 \
-    --prefix-tokens 1024 --output-tokens 8 --context-length 4096 --concurrency 2 \
-    --turns 3 --tool-wait-s 0.05 --seed 42 --repeats 3 --timeout-s 120 \
-    --master-port 0 --output-dir results/kv_cache
-python -m scripts.kv_cache.aggregate "$RUN/requests.jsonl" --output-dir "$RUN"
-```
-
-Comparison rotates backend order and includes the recovery checks in each
-repeat. The `replay` phase grows fixed prompts across concurrent trajectories.
-Generated output never changes the next input. Only prompt reuse is measured.
-Decode reuse is unavailable. Keep output shorter than one block, prefixes
-aligned to chunks and chunks divisible by the GPU block size.
-
-The benchmark sets one LMCache MP server's capacity and initial allocation to
-the same GiB as the Mooncake rank's segment, with lazy allocation disabled.
-It uses engine-driven transfers, no pin groups, no L2 adapters, no P2P, no
-lazy offload or eager prefetch, and clears LMCache during the reset check.
-The Mooncake private buffer and process overhead are separate from KV capacity.
-
-| Output in the run directory | Interpretation |
-| --- | --- |
-| `plan.json`, `versions.json` | Options, seed, order, service plan and preflight details |
-| `requests.jsonl` | PSRL gRPC samples, prompt digests, output IDs, actual geometry and phase counters |
-| `summary.csv`, `summary.md` | Automatic per-repeat, per-phase metrics and compact comparison |
-| `errors.json` | Evidence checks that stopped a comparison, when present |
-| Per-arm directories | Server logs, prefill composition and the dedicated Master or MP log |
-
-The aggregate command also accepts multiple JSONL files. It deduplicates
-identical request records and rejects conflicting duplicates. Inspect failed
-and unverified samples before using timings. Missing telemetry, interrupted
-counters and undefined rates appear as `N/A`.
-
-- Native PrefillStats count each prompt once. GPU hits, external hits and
-  computed tokens must sum to prompt length. Re-prefill subtracts both hit
-  counts from the candidate historical prefix and floors the result at zero.
-- Lookup hit tokens measure scheduler queries. Transfer metrics use one delta
-  per phase on its final row. Mooncake reports successful `save_put`,
-  `load_get` and `lookup_exists` operations, failures and failed keys.
-  A failed load followed by recomputation invalidates the measurement.
-- LMCache measures from submission to acknowledged store commit or completed
-  retrieval scatter. Its intervals include staging and dispatch. Lookup time
-  and failed key counts are unavailable. Compare end-to-end latency and
-  throughput across backends. Operation bandwidth is diagnostic.
-- TTFT starts at request submission and ends at the first streamed token.
-  Request latency includes completion. Throughput uses phase wall time with
-  waits. Tool waits are summed across requests and can overlap.
-- Startup is separate. RSS and available PSS are sampled every 250 ms across
-  the actor and its descendants. Peaks accumulate through the current phase.
-  Shared memory can appear multiple times in RSS. Metadata is included in
-  process memory and has no independent counter.
-
 ## Stop or roll back
 
-Let the benchmark finish or send Ctrl-C or SIGTERM to its driver. A normal
-shutdown stops gRPC and the engine, terminates only the owned cache child
-and removes its worker JSON. Logs and experiment files remain. Training uses
-coordinator shutdown. If the actor dies abruptly, the Master receives a parent
-death signal. Inspect the job's private directory for stale files after a hard
-kill. Never issue a global process kill or clear another job's Master.
+Use coordinator shutdown to stop the rollout servers, terminate their cache
+processes and remove the worker JSON. If the actor dies abruptly, the Master
+receives a parent death signal. Inspect the job's private directory for stale
+files after a hard kill. Never issue a global process kill or clear another
+job's Master.
 
 To roll back, stop the job and restart with the APC or LMCache array above.
 Neither path loads the native Mooncake client. Keep a separately pinned image
