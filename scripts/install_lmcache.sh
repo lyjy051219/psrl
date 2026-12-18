@@ -24,9 +24,32 @@ apply_lmcache_patch() {
     fi
 }
 
-# The connector, message queue and dependency changes can already be applied independently.
+mp_paths=(lmcache/integration/vllm/lmcache_mp_{connector,metadata}.py)
+apply_lmcache_mp_patch() (
+    local selection=("${mp_paths[@]/#/--include=}")
+    if git apply --reverse --check "${selection[@]}" "$LMCACHE_PATCH" 2>/dev/null; then
+        return
+    fi
+    if git apply --check "${selection[@]}" "$LMCACHE_PATCH" 2>/dev/null; then
+        git apply "${selection[@]}" "$LMCACHE_PATCH"
+        return
+    fi
+
+    # Merge overlapping connector changes in a private index so a conflict
+    # leaves both the checkout and the caller's staging area untouched.
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -f "$tmp/index" "$tmp/index.lock"; rmdir "$tmp"' EXIT
+    export GIT_INDEX_FILE="$tmp/index"
+    git read-tree HEAD
+    git add -- "${mp_paths[@]}"
+    git apply --cached --3way "${selection[@]}" "$LMCACHE_PATCH" || exit 1
+    git checkout-index --force -- "${mp_paths[@]}"
+)
+
+apply_lmcache_mp_patch
 mq_path=lmcache/v1/multiprocess/mq.py
-apply_lmcache_patch --exclude="$mq_path" --include='lmcache/*'
+apply_lmcache_patch "${mp_paths[@]/#/--exclude=}" --exclude="$mq_path" --include='lmcache/*'
 apply_lmcache_patch --include="$mq_path"
 apply_lmcache_patch --include='requirements/*'
 rm -rf ./*.so ./build
