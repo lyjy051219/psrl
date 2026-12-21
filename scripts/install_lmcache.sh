@@ -47,10 +47,19 @@ apply_lmcache_mp_patch() (
     git checkout-index --force -- "${mp_paths[@]}"
 )
 
-apply_lmcache_mp_patch
 mq_path=lmcache/v1/multiprocess/mq.py
-apply_lmcache_patch "${mp_paths[@]/#/--exclude=}" --exclude="$mq_path" --include='lmcache/*'
-apply_lmcache_patch --include="$mq_path"
+# Restore the stock wire protocol only for the exact PSRL multipart implementation.
+if [[ $(git hash-object "$mq_path") == 038aac11a988c9d930c3d24a8b31f4eb92e3c6e4 ]]; then
+    git restore --source=HEAD --worktree -- "$mq_path"
+elif grep -q '^_INLINE_FRAME_BYTES' "$mq_path"; then
+    echo "[ERROR] $mq_path has local edits to the multipart protocol. Resolve them before reinstalling." >&2
+    exit 1
+fi
+
+apply_lmcache_mp_patch
+pickle_path=lmcache/v1/multiprocess/transfer_context/pickle.py
+apply_lmcache_patch "${mp_paths[@]/#/--exclude=}" --exclude="$pickle_path" --include='lmcache/*'
+apply_lmcache_patch --include="$pickle_path"
 apply_lmcache_patch --include='requirements/*'
 rm -rf ./*.so ./build
 python -m pip uninstall lmcache -y

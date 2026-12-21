@@ -54,7 +54,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 import grpc
 from psrl.utils.common.nixl_metadata import ClientInfoUpdates
 from psrl.utils.common.tms_env import prepend_python_library_path
-from psrl.utils.kv_cache import KVCacheManager
+from psrl.utils.kv_cache import KVCacheManager, resolve_backend
 from psrl.utils.logger import (
     DualOutputHandler,
     EventType,
@@ -217,6 +217,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
 
         self.kv_cache_manager: KVCacheManager | None = None
+        self._lmcache_nodes: list[ActorHandle] = []
+        self._headless_stopping = False
         self._cache_watch: asyncio.Task | None = None
         self._sync_paused = False
         self._cache_owner: asyncio.Task | None = None
@@ -352,9 +354,23 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         return {"kv_events_config": kv_events_config}
 
     async def launch_server(
-        self, master_address: str | None = None, master_port: int | None = None, dp_rpc_port: int | None = None
+        self,
+        master_address: str | None = None,
+        master_port: int | None = None,
+        dp_rpc_port: int | None = None,
+        *,
+        headless_servers: list[ActorHandle] | None = None,
     ):
         try:
+            if headless_servers:
+                backend = resolve_backend(
+                    self.psrl_config,
+                    self.config,
+                    self.gen_interface.role,
+                    is_reward_model=self._is_reward_model(),
+                )
+                if backend == "lmcache":
+                    self._lmcache_nodes = headless_servers
             await self._launch_server(master_address, master_port, dp_rpc_port)
         except BaseException:
             await self.shutdown()
@@ -366,6 +382,66 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         except RuntimeError:
             psrl_logger.exception("[KVCache] Cache service exited. Stopping the rollout server.")
             await self.shutdown()
+
+    async def _serve_lmcache_node(self, args: argparse.Namespace) -> None:
+        """
+        Reap the local MP server before a headless worker exits.
+        """
+
+        def serve() -> None:
+            from verl.workers.rollout.vllm_rollout.utils import SuppressSignalInThread
+            from vllm.entrypoints.cli.serve import run_headless
+
+            args.api_server_count = 0
+            with SuppressSignalInThread():
+                run_headless(args)
+
+        try:
+            await asyncio.to_thread(serve)
+        except (Exception, SystemExit):
+            psrl_logger.exception("[LMCache] Headless vLLM worker stopped.")
+        finally:
+            try:
+                await self.shutdown()
+            finally:
+                # Match veRL's failure signal after releasing the node's detached MP process.
+                if not self._headless_stopping:
+                    os._exit(1)
+
+    def prepare_headless_shutdown(self) -> None:
+        """
+        Keep the actor alive for acknowledgement while its workers unregister from LMCache.
+        """
+        self._headless_stopping = True
+
+    async def _wait_for_lmcache_nodes(self, requests: list[ray.ObjectRef], timeout_s: float) -> None:
+        """
+        Settle every RPC before advancing the replica to the next lifecycle phase.
+        """
+        results = await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), timeout_s)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _shutdown_engine(self) -> None:
+        """
+        Keep each MP server available until its vLLM workers can unregister.
+        """
+        nodes = self._lmcache_nodes
+        try:
+            if nodes:
+                await self._wait_for_lmcache_nodes(
+                    [node.prepare_headless_shutdown.remote() for node in nodes], timeout_s=10
+                )
+        finally:
+            try:
+                if getattr(self, "engine", None) is not None:
+                    self.engine.shutdown()
+                    self.engine = None
+            finally:
+                if nodes:
+                    await self._wait_for_lmcache_nodes([node.shutdown.remote() for node in nodes], timeout_s=20)
+                    self._lmcache_nodes = []
 
     async def shutdown(self) -> None:
         """
@@ -389,9 +465,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                     self._gateway_client = None
             finally:
                 try:
-                    if getattr(self, "engine", None) is not None:
-                        self.engine.shutdown()
-                        self.engine = None
+                    await self._shutdown_engine()
                 finally:
                     if self.kv_cache_manager is not None:
                         await self.kv_cache_manager.close()
@@ -496,6 +570,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         }
 
         self.kv_cache_manager = await self._build_kv_cache_manager()
+        if self._headless_stopping:
+            raise RuntimeError("Replica shutdown started while the local MP server was starting.")
         args.update(self.kv_cache_manager.get_engine_kwargs())
 
         # SMG consumes the merged GPU and LMCache event stream through localhost.
@@ -618,6 +694,8 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
         # 3. launch server
         if self.node_rank == 0:
             await self.run_server(server_args)
+        elif self.kv_cache_manager.enabled:
+            self.task = asyncio.create_task(self._serve_lmcache_node(server_args))
         else:
             await self.run_headless(server_args)
 
@@ -999,6 +1077,20 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
     async def clear_kv_cache(self, *, weight_update: bool = False):
         async with self._cache_barrier():
             await self._assert_kv_cache_manager().reset_caches(weight_update=weight_update)
+            if weight_update and self._lmcache_nodes:
+                await self._wait_for_lmcache_nodes(
+                    [node.reset_headless_lmcache.remote() for node in self._lmcache_nodes],
+                    self._timeout,
+                )
+
+    async def reset_headless_lmcache(self) -> None:
+        """
+        Apply the weight update policy to the node's MP server after the shared engine reset.
+        """
+        manager = self.kv_cache_manager
+        if self.node_rank == 0 or manager is None or not manager.enabled:
+            raise RuntimeError("Expected a headless LMCache node.")
+        await manager.backend.after_weight_update()
 
     async def release_kv_cache(self):
         if self._requires_cache_barrier:
@@ -1932,9 +2024,12 @@ class PSRL_vLLMReplica(vLLMReplica):
         await asyncio.gather(
             *[
                 server.launch_server.remote(
-                    master_address=master_address, master_port=master_port, dp_rpc_port=dp_rpc_port
+                    master_address=master_address,
+                    master_port=master_port,
+                    dp_rpc_port=dp_rpc_port,
+                    headless_servers=self.servers[1:] if rank == 0 else None,
                 )
-                for server in self.servers
+                for rank, server in enumerate(self.servers)
             ]
         )
 
@@ -1947,7 +2042,5 @@ class PSRL_vLLMReplica(vLLMReplica):
             else f"{server_address}:{server_port}"
         )
 
-        # AGENT(VERL): Only keep one server handle for PSRL
-        server_handle = self.servers[0]
-        self.servers = [server_handle]
-        await self.servers[0].is_init_model.remote()
+        self.servers = [self._server_handle]
+        await self._server_handle.is_init_model.remote()

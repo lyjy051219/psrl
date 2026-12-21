@@ -269,7 +269,7 @@ class LMCacheConfig:
         metadata: dict[str, str] = {}
         if self.replica_id:
             metadata["replica_id"] = self.replica_id
-            if self.enable_p2p and self.replica_nnodes > 1:
+            if self.enable_p2p:
                 metadata["replica_nnodes"] = str(self.replica_nnodes)
         if self.replica_id and self.lmcache_instance_id:
             metadata["node_instance_id"] = self.lmcache_instance_id
@@ -665,14 +665,18 @@ def resolve_backend(
     """
     lm = psrl_config.get("lmcache") or {}
     mc = psrl_config.get("mooncake") or {}
-    if any(type(node.get("enable", False)) is not bool for node in (lm, mc)):
-        raise ValueError("Use booleans for psrl.lmcache.enable and psrl.mooncake.enable.")
-    if lm.get("enable") and mc.get("enable"):
+    lm_enabled = lm.get("enable", False)
+    mc_enabled = mc.get("enable", False)
+    if type(lm_enabled) not in (bool, int) or lm_enabled not in (0, 1):
+        raise ValueError("Use a boolean or 0/1 for psrl.lmcache.enable.")
+    if not isinstance(mc_enabled, bool):
+        raise ValueError("Use a boolean for psrl.mooncake.enable.")
+    if lm_enabled and mc_enabled:
         raise ValueError("Enable only one of psrl.lmcache.enable and psrl.mooncake.enable.")
-    if not lm.get("enable") and not mc.get("enable"):
+    if not lm_enabled and not mc_enabled:
         return "none"
 
-    mooncake = MooncakeConfig(**mc) if mc.get("enable") else None
+    mooncake = MooncakeConfig(**mc) if mc_enabled else None
     if mooncake is not None:
         routing = (psrl_config.get("rollout_coordination") or {}).get("routing_strategy") or {}
         if (
@@ -689,7 +693,7 @@ def resolve_backend(
 
     agent = rollout_config.get("agent") or {}
     if not enable_for_pool(
-        mc if mc.get("enable") else lm,
+        mc if mc_enabled else lm,
         tag,
         is_reward_model=is_reward_model or tag == "reward",
         is_teacher_model=tag == "teacher",
@@ -697,12 +701,20 @@ def resolve_backend(
     ):
         return "none"
     raw = (rollout_config.get("engine_kwargs") or {}).get("vllm") or {}
-    engine = {key.replace("-", "_"): value for key, value in raw.items() if value is not None}
-    if any(
-        key.split(".")[0] in {"config", "kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}
-        for key in engine
-    ):
-        raise ValueError("Remove vLLM config files, kv_transfer_config and KV offloading options. Use PSRL switches.")
+    engine = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        key = key.replace("-", "_")
+        if mooncake is None:
+            # vLLM activates native offloading only when a size is supplied.
+            if key == "kv_offloading_backend" and value == "native":
+                continue
+            if key == "kv_transfer_config" and isinstance(value, Mapping) and not value:
+                continue
+        if key.partition(".")[0] in {"config", "kv_transfer_config", "kv_offloading_size", "kv_offloading_backend"}:
+            raise ValueError(f"Remove conflicting vLLM option {key!r} and use PSRL cache switches.")
+        engine[key] = value
     if (
         not rollout_config.get("enable_prefix_caching", True)
         or engine.get("enable_prefix_caching", True) is not True
