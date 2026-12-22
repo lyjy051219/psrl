@@ -1939,8 +1939,6 @@ class PSRL_vLLMReplica(vLLMReplica):
             f"Worker count mismatch: workers={len(self.workers)}, world_size={self.world_size}."
         )
 
-        self._validate_launch_requirements()
-
         # get (node_id, CUDA_VISIBLE_DEVICES) of all workers
         worker_infos = await asyncio.gather(
             *[
@@ -1977,6 +1975,7 @@ class PSRL_vLLMReplica(vLLMReplica):
 
             # AGENT(VERL): PSRL-specific environment variables.
             env_vars = {
+                "RAY_ADDRESS": ray.get_runtime_context().gcs_address,
                 "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
                 # Disaggregated weight synchronization requires disabling NCCL cuMem.
@@ -2021,7 +2020,7 @@ class PSRL_vLLMReplica(vLLMReplica):
                 ),
                 runtime_env={"env_vars": env_vars},
                 name=name,
-                max_concurrency=self.max_concurrency,
+                max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(
                 psrl_config=self.psrl_config,
                 config=self.config,
