@@ -26,7 +26,12 @@ def allocate_node_ports(count: int) -> tuple[str, list[int]]:
 
 
 def spawn_process(
-    argv: list[str], log_path: str, what: str, *, error_type: type[CacheRuntimeError] = CacheRuntimeError
+    argv: list[str],
+    log_path: str,
+    what: str,
+    *,
+    error_type: type[CacheRuntimeError] = CacheRuntimeError,
+    env: dict[str, str] | None = None,
 ) -> subprocess.Popen:
     """
     Launch a detached cache process with its output redirected to a file.
@@ -36,6 +41,7 @@ def spawn_process(
         log_path (str): File to append stdout/stderr to.
         what (str): Human-readable process name for logging.
         error_type: Runtime exception reported to the service owner.
+        env: Child environment. Inherit the parent environment when omitted.
 
     Returns:
         subprocess.Popen: The running process handle.
@@ -51,6 +57,7 @@ def spawn_process(
         with open(log_path, "ab") as log_file:
             return subprocess.Popen(
                 argv,
+                env=env,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,

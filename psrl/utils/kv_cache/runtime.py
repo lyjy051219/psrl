@@ -9,6 +9,7 @@ cache state. Cache operations live in :mod:`psrl.utils.kv_cache.lmcache`.
 import asyncio
 import atexit
 import logging
+import os
 import subprocess
 import sys
 
@@ -124,7 +125,10 @@ class LMCacheMPRuntime:
         if self._process is not None:
             return
         argv = _server_cli("server", *self.config.to_server_argv())
-        self._process = spawn_process(argv, log_path, "LMCache MP server", error_type=LMCacheMPRuntimeError)
+        # Synchronous usage reports can exhaust the shutdown grace period on restricted networks.
+        env = os.environ.copy()
+        env.setdefault("LMCACHE_TRACK_USAGE", "false")
+        self._process = spawn_process(argv, log_path, "LMCache MP server", error_type=LMCacheMPRuntimeError, env=env)
         atexit.register(self.stop)
         try:
             await _await_ready(
