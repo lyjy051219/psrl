@@ -79,7 +79,8 @@ class LMCacheBackend(KVCacheBackend):
                 f"p2p={config.p2p_transfer_engine if config.enable_p2p else 'off'}."
             )
         node_ip, ports = allocate_node_ports(3 if config.enable_p2p else 2)
-        config.server_host = "127.0.0.1"
+        # P2P peers send lookups to the advertised node IP on the MP message queue port.
+        config.server_host = node_ip if config.enable_p2p else "127.0.0.1"
         config.server_port, config.http_port = ports[:2]
         if config.enable_p2p or config.coordinator_event_reporting:
             config.http_host = "0.0.0.0"
