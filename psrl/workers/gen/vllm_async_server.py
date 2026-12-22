@@ -986,6 +986,17 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             if self._sleep_level is not None or not self._weights_ready:
                 raise RuntimeError("Generation requires awake memory and successfully loaded weights.")
 
+    @contextmanager
+    def _abort_parked_requests_on_error(self):
+        """
+        Let parked requests retry elsewhere if a memory transition fails or is cancelled.
+        """
+        try:
+            yield
+        except BaseException:
+            self.grpc_servicer.fail_generation_admission()
+            raise
+
     async def sleep(self, level: int, force: bool = False):
         reward_model = self._is_reward_model()
         if reward_model:
@@ -1001,20 +1012,27 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
                 if not force and (self._sync_paused or self._sleep_level is not None):
                     raise RuntimeError("Cannot sleep a paused or sleeping cache.")
                 self.grpc_servicer.pause_generation_admission()
-                await self.close_grpc_generate_admission()
-                await self.pause_generation(clear_cache=False)
-                await self.kv_cache_manager.reset_caches(reset_connector=False)
-                if level == 2:
-                    self._weights_ready = False
-                if level > 0:
-                    await self.engine.engine_core.call_utility_async("psrl_sleep_memory", level)
-                self._sleep_level = level
-                self._sync_paused = False
-        elif force:
+                with self._abort_parked_requests_on_error():
+                    await self.close_grpc_generate_admission()
+                    await self.pause_generation(clear_cache=False)
+                    await self.kv_cache_manager.reset_caches(reset_connector=False)
+                    if level == 2:
+                        self._weights_ready = False
+                    if level > 0:
+                        await self.engine.engine_core.call_utility_async("psrl_sleep_memory", level)
+                    self._sleep_level = level
+                    self._sync_paused = False
+                    self._finish_sleep(level)
+            return
+
+        if force:
             await self.pause_generation(clear_cache=False)
             await self.engine.engine_core.call_utility_async("psrl_sleep_memory", level)
         else:
             await self.engine.sleep(level, mode="abort")
+        self._finish_sleep(level)
+
+    def _finish_sleep(self, level: int) -> None:
         if level == 2 and not self._is_reward_model():
             # Released weights cannot satisfy a subsequent version check.
             self.curr_rollout_instance_model_version = [-1] * self.get_instance_num()
@@ -1034,7 +1052,7 @@ class PSRL_vLLMHttpServer(vLLMHttpServer):
             return
 
         if self._requires_cache_barrier:
-            with self._cache_operation():
+            with self._cache_operation(), self._abort_parked_requests_on_error():
                 self.kv_cache_manager.require_healthy()
                 level = self._sleep_level
                 if level is None:
